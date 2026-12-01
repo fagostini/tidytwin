@@ -7,7 +7,7 @@ repository = "https://github.com/fagostini/tidytwin"
 
 [dependencies]
 blake3 = "1.8.7"
-eframe = "0.37.0"
+eframe = { version = "0.37.0", features = ["persistence"] }
 image = "0.25"
 image_hasher = "3.1.1"
 lofty = "0.25.5"

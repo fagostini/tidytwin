@@ -2,8 +2,9 @@
 Type=Application
 Name=TidyTwin
 Comment=Find and clean up duplicate files
-Exec=tidytwin
+Exec=tidytwin %F
 Icon=tidytwin
 Terminal=false
 Categories=Utility;FileTools;
 StartupWMClass=tidytwin
+MimeType=inode/directory;

@@ -25,17 +25,18 @@ Find exact and similar duplicates, clean up clutter, see what fills your disk, a
 |---|---|
 | 🧬 **Exact duplicates** | Match by any mix of name, size, modified time and content (BLAKE3 hash). |
 | 📁 **Duplicate folders** | Whole directories with identical contents. |
-| 🖼️ **Similar images** | Perceptual hashing finds resized or re-encoded copies. |
+| 🖼️ **Similar images** | Perceptual hashing finds resized or re-encoded copies; compare a group side by side with resolution and size. |
 | 🎵 **Similar music** | Matches tracks by artist, title and duration (from tags). |
 | 🧹 **Clutter** | Empty files/folders, temp files, broken symlinks, rebuildable caches, misnamed images, unportable names ([details](#clutter-detection)). |
 | 📊 **Disk usage** | Treemap and largest-files list. |
 | ⇄ **Sync** | Compare two directories by relative path and copy missing or newer files. |
 | 🔀 **Merge** | Two-way or three-way (git-style) text merge with per-hunk conflict resolution. |
-| ↩️ **Safe cleanup** | Trash, quarantine, move, hardlink, reflink or delete. Every action is journaled and can be undone from the History tab or with `tidytwin undo-last`. |
+| ↩️ **Safe cleanup** | Trash, quarantine, move, hardlink, reflink or delete. Every action is journaled and can be undone right away from the notification, from the History tab or with `tidytwin undo-last`. |
 | 🛡️ **Protected folders** | Files in them are never selected or removed. OS and installed-software folders are protected by default. |
-| ✅ **Keep rules** | Auto-select every copy except the oldest, newest, shortest path or first root. |
+| ✅ **Keep rules** | Auto-select every copy except the oldest, newest, shortest path, first root, largest file, highest resolution or highest bitrate; prefer paths like `/Photos/;/Archive/`. |
 | 🙈 **Ignore groups** | Hide a duplicate group you want to keep from future scans; it comes back if its files change. |
-| ⏰ **Scheduled scans** | Periodic background scans via a systemd user timer; open the reports in the GUI. |
+| ⏰ **Scheduled scans** | Periodic background scans via a systemd user timer; the GUI shows the schedule and opens the latest report. |
+| ⭐ **Presets** | Save scan setups (folders, mode, excludes, what to find) by name. Settings are remembered between runs. |
 
 ### Clutter detection
 
@@ -118,7 +119,7 @@ tidytwin scan --exclude node_modules --format csv --out dups.csv ~/Pictures ~/Ba
 <summary>Full usage</summary>
 
 ```
-tidytwin                                    start the GUI
+tidytwin [FOLDER...]                        start the GUI (optionally with folders to scan)
 tidytwin scan [OPTIONS] PATH...             find duplicates, print report
 tidytwin schedule hourly|daily|weekly [OPTIONS] PATH...
                                             run the scan periodically
@@ -159,9 +160,13 @@ Scheduled scans with `--report` send a desktop notification (via `notify-send`) 
 | <kbd>Ctrl</kbd>+<kbd>R</kbd> | Scan |
 | <kbd>Esc</kbd> | Cancel scan |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Filter |
-| <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Undo last batch (History tab) |
+| <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Undo the action just run (any tab, while its notification shows) or the last batch (History tab) |
+| <kbd>Ctrl</kbd>+<kbd>1</kbd>…<kbd>9</kbd> | Switch tab |
+| <kbd>↑</kbd> <kbd>↓</kbd> | Move through the results list |
+| <kbd>Space</kbd> | Select / deselect the file, or fold the group |
+| <kbd>Enter</kbd> | Compare the current image group |
 
-Drop folders on the window to add them.
+Drop folders on the window to add them, or open a folder with TidyTwin from your file manager.
 
 ## Data
 
