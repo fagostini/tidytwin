@@ -15,6 +15,19 @@ pub enum State {
     Differ,
 }
 
+impl State {
+    pub fn label(self) -> &'static str {
+        match self {
+            State::OnlyA => "Only in A",
+            State::OnlyB => "Only in B",
+            State::Same => "Same",
+            State::NewerA => "Newer in A",
+            State::NewerB => "Newer in B",
+            State::Differ => "Different",
+        }
+    }
+}
+
 pub struct Row {
     pub rel: PathBuf,
     pub a: Option<FileEntry>,

@@ -10,14 +10,18 @@ mod undo;
 use eframe::egui::{self, Color32, RichText};
 use merge::{Chunk, Merge, Pick};
 use scan::*;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, atomic::Ordering, mpsc};
+use std::time::Instant;
 use undo::{Journal, new_batch};
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if !args.is_empty() {
+    // Only folders given (file manager "Open with"): GUI with those folders, else headless CLI.
+    let open_dirs = !args.is_empty() && args.iter().all(|a| std::path::Path::new(a).is_dir());
+    if !args.is_empty() && !open_dirs {
         std::process::exit(cli::run(&args));
     }
     eframe::run_native(
@@ -29,11 +33,26 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             setup_style(&cc.egui_ctx);
             let mut app = App::default();
+            if let Some(saved) = cc.storage.and_then(|st| eframe::get_value::<Saved>(st, eframe::APP_KEY)) {
+                app.load_saved(saved);
+            }
+            if open_dirs {
+                app.s.mode = Mode::Dirs;
+                app.s.exclude = merge_excludes(app.s.mode, Mode::Dirs, &app.s.exclude);
+                app.s.roots = args.iter().map(|a| std::fs::canonicalize(a).unwrap_or_else(|_| a.into())).collect();
+            }
+            app.refresh_schedule();
+            // A scheduled scan ran in the background: show its newest report right away.
+            if app.sched.0.is_some()
+                && let Some(p) = app.sched.1.clone()
+            {
+                app.load_report(&p);
+            }
             let days = app.journal.settings.retention_days;
             match app.journal.purge(days) {
                 Ok(0) => {}
                 Ok(n) => app.log.push(format!("purged {n} quarantined files older than {days} days")),
-                Err(e) => app.log.push(format!("purge: {e}")),
+                Err(e) => app.error(format!("purge: {e}")),
             }
             Ok(Box::new(app))
         }),
@@ -101,7 +120,7 @@ fn app_icon() -> egui::IconData {
     egui::IconData { rgba, width: N as u32, height: N as u32 }
 }
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(PartialEq, Clone, Copy, Serialize, Deserialize)]
 enum Mode {
     Dirs,
     Home,
@@ -142,6 +161,28 @@ impl Mode {
     }
 }
 
+/// New Exclude string after switching mode: the new presets plus whatever the user added
+/// on top of the old ones.
+fn merge_excludes(old: Mode, new: Mode, cur: &str) -> String {
+    let preset = old.excludes();
+    let preset: Vec<&str> = preset.split(';').collect();
+    let mut out = new.excludes();
+    for x in cur.split(';').map(str::trim).filter(|x| !x.is_empty() && !preset.contains(x)) {
+        if !out.split(';').any(|y| y == x) {
+            out = format!("{out};{x}");
+        }
+    }
+    out
+}
+
+#[test]
+fn excludes_keep_user_entries() {
+    let cur = format!("{};/mine/", Mode::Dirs.excludes());
+    let m = merge_excludes(Mode::Dirs, Mode::Home, &cur);
+    assert!(m.starts_with(&Mode::Home.excludes()) && m.ends_with(";/mine/"), "{m}");
+    assert_eq!(merge_excludes(Mode::Home, Mode::Dirs, &m), cur);
+}
+
 fn home() -> PathBuf {
     std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
@@ -176,17 +217,43 @@ struct ScanResult {
     sync: Vec<sync::Row>,
     scanned: usize,
     secs: f32,
+    /// Scan stopped early: lists are incomplete.
+    cancelled: bool,
 }
 
-struct MergeState {
-    left: PathBuf,
-    right: PathBuf,
-    base: Option<PathBuf>,
-    m: Merge,
-    edited: Option<String>, // Some = user is hand-editing result
+/// Result lists before an action, to put back if that action's batch is undone.
+#[derive(Clone)]
+struct Snap {
+    groups: Vec<Group>,
+    dirs: Vec<Group>,
+    images: Vec<Group>,
+    audio: Vec<Group>,
+    junk: Vec<Group>,
+    junk_kind: Vec<junk::Kind>,
+    largest: Vec<FileEntry>,
 }
 
-struct App {
+impl Snap {
+    fn of(r: &ScanResult) -> Self {
+        Snap { groups: r.groups.clone(), dirs: r.dirs.clone(), images: r.images.clone(), audio: r.audio.clone(), junk: r.junk.clone(), junk_kind: r.junk_kind.clone(), largest: r.largest.clone() }
+    }
+    fn restore(self, r: &mut ScanResult) {
+        (r.groups, r.dirs, r.images, r.audio, r.junk, r.junk_kind, r.largest) = (self.groups, self.dirs, self.images, self.audio, self.junk, self.junk_kind, self.largest);
+    }
+}
+
+/// Short-lived message over the results; `undo` = batch its Undo button reverts.
+struct Toast {
+    msg: String,
+    err: bool,
+    undo: Option<u64>,
+    at: Instant,
+}
+
+/// Everything about *what* to scan: saved between runs and as named presets.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct ScanPrefs {
     mode: Mode,
     roots: Vec<PathBuf>,
     crit: Criteria,
@@ -201,51 +268,9 @@ struct App {
     audio_tol: u64,
     find_junk: bool,
     find_corrupt: bool,
-    sched_freq: &'static str,
-    tab: Tab,
-    running: Option<(Arc<Progress>, mpsc::Receiver<ScanResult>)>,
-    res: Option<ScanResult>,
-    sel: HashSet<PathBuf>,
-    filter: String,
-    keep: KeepRule,
-    prefer: String,
-    action: Action,
-    confirm: Option<Tab>,
-    log: Vec<String>,
-    merge: Option<MergeState>,
-    journal: Journal,
-    cache: Arc<HashCache>,
-    confirm_purge: bool,
-    treemap: bool,
-    tm_node: usize,
-    sync_show: [bool; 6],
-    sync_sel: HashSet<PathBuf>,
-    sort: Sort,
-    collapsed: HashSet<(u8, usize)>,
-    // ponytail: unbounded thumbnail cache; add LRU if memory matters on huge image sets.
-    thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
-    thumb_ch: (mpsc::Sender<(PathBuf, egui::ColorImage)>, mpsc::Receiver<(PathBuf, egui::ColorImage)>),
-    log_open: bool,
-    title: String,
 }
 
-#[derive(PartialEq, Clone, Copy, Debug)]
-enum Sort {
-    Wasted,
-    Size,
-    Count,
-    Path,
-}
-
-/// One line of the virtualized groups list.
-enum Row {
-    Head(usize),
-    File(usize, usize),
-}
-
-const THUMB: f32 = 72.0;
-
-impl Default for App {
+impl Default for ScanPrefs {
     fn default() -> Self {
         Self {
             mode: Mode::Dirs,
@@ -262,12 +287,130 @@ impl Default for App {
             audio_tol: 3,
             find_junk: true,
             find_corrupt: false,
+        }
+    }
+}
+
+/// What eframe persists between runs.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Saved {
+    scan: ScanPrefs,
+    presets: Vec<(String, ScanPrefs)>,
+    keep: Option<KeepRule>,
+    prefer: String,
+    action: Option<Action>,
+    sort: Option<Sort>,
+    sched_freq: String,
+}
+
+struct MergeState {
+    left: PathBuf,
+    right: PathBuf,
+    base: Option<PathBuf>,
+    m: Merge,
+    edited: Option<String>, // Some = user is hand-editing result
+}
+
+struct App {
+    s: ScanPrefs,
+    presets: Vec<(String, ScanPrefs)>,
+    preset_name: String,
+    sched_freq: &'static str,
+    /// (installed schedule frequency, newest scheduled report)
+    sched: (Option<String>, Option<PathBuf>),
+    tab: Tab,
+    running: Option<(Arc<Progress>, mpsc::Receiver<ScanResult>)>,
+    res: Option<ScanResult>,
+    sel: HashSet<PathBuf>,
+    filter: String,
+    filter_ext: String,
+    filter_mb: u64,
+    keep: KeepRule,
+    prefer: String,
+    action: Action,
+    confirm: Option<Tab>,
+    log: Vec<String>,
+    merge: Option<MergeState>,
+    journal: Journal,
+    cache: Arc<HashCache>,
+    confirm_purge: bool,
+    treemap: bool,
+    tm_node: usize,
+    sync_show: [bool; 6],
+    sync_sel: HashSet<PathBuf>,
+    sort: Sort,
+    collapsed: HashSet<(u8, usize)>,
+    thumbs: Thumbs,
+    /// Large decodes for the image compare view.
+    previews: Thumbs,
+    thumb_ch: (mpsc::Sender<Decoded>, mpsc::Receiver<Decoded>),
+    /// Image group open in the compare view.
+    compare: Option<usize>,
+    compare_size: f32,
+    log_open: bool,
+    title: String,
+    toast: Option<Toast>,
+    /// Lists before the last action, restored if its batch is undone.
+    snap: Option<(u64, Snap)>,
+    /// (phase, when it started) for the time-left estimate.
+    phase_t: (u8, Instant),
+    /// Phases this scan runs, in order.
+    steps: Vec<u8>,
+    /// Keyboard cursor in the groups list (row index), shown once arrows are used.
+    cursor: usize,
+    kb_nav: bool,
+    /// Groups list scroll offset and viewport height from the last frame.
+    scroll: (f32, f32),
+}
+
+/// Decoded image: (path, pixels, is large preview, original width × height).
+type Decoded = (PathBuf, egui::ColorImage, bool, [u32; 2]);
+// ponytail: thumbnail cache capped by wholesale clear (see ui()); true LRU if the flicker shows.
+type Thumbs = HashMap<PathBuf, Option<(egui::TextureHandle, [u32; 2])>>;
+
+#[derive(PartialEq, Clone, Copy, Debug, Serialize, Deserialize)]
+enum Sort {
+    Wasted,
+    Size,
+    Count,
+    Path,
+}
+
+impl Sort {
+    fn label(self) -> &'static str {
+        match self {
+            Sort::Wasted => "Most wasted",
+            Sort::Size => "Biggest",
+            Sort::Count => "Most copies",
+            Sort::Path => "Path",
+        }
+    }
+}
+
+/// One line of the virtualized groups list.
+enum Row {
+    Head(usize),
+    File(usize, usize),
+}
+
+const THUMB: f32 = 72.0;
+
+impl Default for App {
+    fn default() -> Self {
+        Self {
+            s: ScanPrefs::default(),
+            presets: vec![],
+            preset_name: String::new(),
             sched_freq: "daily",
+            sched: (None, None),
             tab: Tab::Dups,
             running: None,
             res: None,
             sel: HashSet::new(),
             filter: String::new(),
+            filter_ext: String::new(),
+            filter_mb: 0,
             keep: KeepRule::Oldest,
             prefer: String::new(),
             action: Action::Delete,
@@ -284,50 +427,60 @@ impl Default for App {
             sort: Sort::Wasted,
             collapsed: HashSet::new(),
             thumbs: HashMap::new(),
+            previews: HashMap::new(),
             thumb_ch: mpsc::channel(),
+            compare: None,
+            compare_size: 420.0,
             log_open: false,
             title: String::new(),
+            toast: None,
+            snap: None,
+            phase_t: (0, Instant::now()),
+            steps: vec![],
+            cursor: 0,
+            kb_nav: false,
+            scroll: (0.0, 0.0),
         }
     }
 }
 
 const SYNC_STATES: [sync::State; 6] = [sync::State::OnlyA, sync::State::OnlyB, sync::State::Same, sync::State::NewerA, sync::State::NewerB, sync::State::Differ];
 
+
 impl App {
     fn scan_opts(&self) -> ScanOpts {
-        let roots = match self.mode {
+        let roots = match self.s.mode {
             Mode::System => vec![PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" })],
             Mode::Home => vec![home()],
-            _ => self.roots.clone(),
+            _ => self.s.roots.clone(),
         };
-        ScanOpts {
-            roots,
-            min_size: self.min_kib * 1024,
-            exclude: self.exclude.split(';').map(|s| s.trim().to_string()).collect(),
-            follow_hidden: self.hidden,
-        }
+        ScanOpts { roots, min_size: self.s.min_kib * 1024, exclude: self.s.exclude.split(';').map(|s| s.trim().to_string()).collect(), follow_hidden: self.s.hidden }
     }
 
     fn start_scan(&mut self) {
         let opts = self.scan_opts();
-        let (crit, two, top_n) = (self.crit, self.mode == Mode::TwoDirs, self.top_n);
-        let (fd, fi, fa, dist, tol) = (self.find_dirs, self.find_images, self.find_audio, self.img_dist, self.audio_tol);
-        let (fj, fc) = (self.find_junk, self.find_corrupt);
+        let (crit, two, top_n) = (self.s.crit, self.s.mode == Mode::TwoDirs, self.s.top_n);
+        let (fd, fi, fa, dist, tol) = (self.s.find_dirs, self.s.find_images, self.s.find_audio, self.s.img_dist, self.s.audio_tol);
+        let (fj, fc) = (self.s.find_junk, self.s.find_corrupt);
+        // Same order as the thread below runs them; indices into scan::PHASES.
+        self.steps = [(0, true), (5, fj), (1, fd), (2, fi), (3, fa), (4, true)].into_iter().filter(|s| s.1).map(|s| s.0).collect();
+        self.phase_t = (0, Instant::now());
         let ignored = self.journal.settings.ignored.clone();
         let prog = Arc::new(Progress::default());
         let (p, cache) = (prog.clone(), self.cache.clone());
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let t = std::time::Instant::now();
+            let t = Instant::now();
+            let live = || !p.cancel.load(Ordering::Relaxed);
             let files = collect(&opts, &p);
-            let clutter = if fj && !p.cancel.load(Ordering::Relaxed) {
+            let clutter = if fj && live() {
                 p.set_phase(5);
                 junk::find(&opts, &p, fc)
             } else {
                 vec![]
             };
             let roots = opts.roots;
-            if !p.cancel.load(Ordering::Relaxed) {
+            if live() {
                 cache.prune(&roots, &files);
             }
             let mut r = ScanResult {
@@ -337,25 +490,28 @@ impl App {
                 sync: if two { sync::compare(&files, &roots, crit.content, &cache) } else { vec![] },
                 ..Default::default()
             };
-            if fd {
+            if fd && live() {
                 p.set_phase(1);
                 r.dirs = tree::dup_dirs(&files, &roots, &p, &cache);
             }
-            if fi {
+            if fi && live() {
                 p.set_phase(2);
                 r.images = media::similar_images(&files, dist, &p);
             }
-            if fa {
+            if fa && live() {
                 p.set_phase(3);
                 r.audio = media::similar_audio(&files, tol, &p);
             }
             (r.junk, r.junk_kind, r.why) = junk::group(clutter);
-            p.set_phase(4);
-            r.groups = find_dups(files, crit, two, &p, &cache);
+            if live() {
+                p.set_phase(4);
+                r.groups = find_dups(files, crit, two, &p, &cache);
+            }
             for list in [&mut r.groups, &mut r.dirs, &mut r.images, &mut r.audio] {
                 drop_ignored(list, &ignored);
             }
             r.roots = roots;
+            r.cancelled = !live();
             r.secs = t.elapsed().as_secs_f32();
             let _ = cache.save();
             let _ = tx.send(r);
@@ -366,6 +522,10 @@ impl App {
         self.tm_node = 0;
         self.collapsed.clear();
         self.thumbs.clear();
+        self.previews.clear();
+        self.snap = None;
+        self.compare = None;
+        self.cursor = 0;
     }
 
     /// Visible text color for warnings in the current theme.
@@ -410,32 +570,33 @@ impl App {
         }
     }
 
-    /// Thumbnail for an image row; decodes off the UI thread on first request.
-    fn thumb(thumbs: &mut HashMap<PathBuf, Option<egui::TextureHandle>>, tx: &mpsc::Sender<(PathBuf, egui::ColorImage)>, ui: &mut egui::Ui, path: &std::path::Path) {
-        match thumbs.get(path) {
-            Some(Some(t)) => {
+    /// Image for a row (thumbnail) or the compare view (`big`), fitted in a `side`-px square;
+    /// decodes off the UI thread on first request. Returns the response (clickable) and the
+    /// original width × height once decoded.
+    fn thumb(map: &mut Thumbs, tx: &mpsc::Sender<Decoded>, ui: &mut egui::Ui, path: &std::path::Path, side: f32, big: bool) -> (egui::Response, Option<[u32; 2]>) {
+        match map.get(path) {
+            Some(Some((t, dim))) => {
                 let s = t.size_vec2();
-                let k = THUMB / s.x.max(s.y);
-                ui.add_sized([THUMB, THUMB], egui::Image::new((t.id(), s * k)));
+                let k = side / s.x.max(s.y);
+                (ui.add_sized([side, side], egui::Image::new((t.id(), s * k)).sense(egui::Sense::click())), Some(*dim))
             }
-            Some(None) => {
-                ui.add_sized([THUMB, THUMB], egui::Spinner::new());
-            }
+            Some(None) => (ui.add_sized([side, side], egui::Spinner::new()), None),
             None => {
-                thumbs.insert(path.to_path_buf(), None);
+                map.insert(path.to_path_buf(), None);
                 let (tx, p, ctx) = (tx.clone(), path.to_path_buf(), ui.ctx().clone());
+                let max = if big { 1600 } else { THUMB as u32 * 2 };
                 rayon::spawn(move || {
                     // Undecodable file → blank 1×1, so it isn't retried every frame.
-                    let img = image::open(&p)
+                    let (img, dim) = image::open(&p)
                         .map(|i| {
-                            let t = i.thumbnail(THUMB as u32 * 2, THUMB as u32 * 2).to_rgba8();
-                            egui::ColorImage::from_rgba_unmultiplied([t.width() as usize, t.height() as usize], t.as_raw())
+                            let t = i.thumbnail(max, max).to_rgba8();
+                            (egui::ColorImage::from_rgba_unmultiplied([t.width() as usize, t.height() as usize], t.as_raw()), [i.width(), i.height()])
                         })
-                        .unwrap_or_else(|_| egui::ColorImage::new([1, 1], vec![Color32::TRANSPARENT]));
-                    let _ = tx.send((p, img));
+                        .unwrap_or_else(|_| (egui::ColorImage::new([1, 1], vec![Color32::TRANSPARENT]), [0, 0]));
+                    let _ = tx.send((p, img, big, dim));
                     ctx.request_repaint();
                 });
-                ui.add_sized([THUMB, THUMB], egui::Spinner::new());
+                (ui.add_sized([side, side], egui::Spinner::new()), None)
             }
         }
     }
@@ -454,7 +615,7 @@ impl App {
                 self.merge = Some(MergeState { m, left: l, right: r, base, edited: None });
                 self.tab = Tab::Merge;
             }
-            Err(e) => self.log.push(format!("open failed: {e}")),
+            Err(e) => self.error(format!("open failed: {e}")),
         }
     }
 
@@ -465,17 +626,107 @@ impl App {
 
     fn save_settings(&mut self) {
         if let Err(e) = self.journal.save() {
-            self.log.push(format!("settings: {e}"));
+            self.error(format!("settings: {e}"));
+        }
+    }
+
+    fn load_saved(&mut self, v: Saved) {
+        self.s = v.scan;
+        self.s.roots.retain(|r| r.is_dir());
+        self.presets = v.presets;
+        self.keep = v.keep.unwrap_or(self.keep);
+        self.prefer = v.prefer;
+        self.action = v.action.unwrap_or(self.action);
+        self.sort = v.sort.unwrap_or(self.sort);
+        self.sched_freq = ["hourly", "daily", "weekly"].into_iter().find(|f| *f == v.sched_freq).unwrap_or(self.sched_freq);
+    }
+
+    fn saved(&self) -> Saved {
+        Saved {
+            scan: self.s.clone(),
+            presets: self.presets.clone(),
+            keep: Some(self.keep),
+            prefer: self.prefer.clone(),
+            action: Some(self.action),
+            sort: Some(self.sort),
+            sched_freq: self.sched_freq.into(),
+        }
+    }
+
+    fn refresh_schedule(&mut self) {
+        self.sched = (cli::schedule_status(), cli::latest_report());
+    }
+
+    /// Log an error and flash it, so it isn't lost in the folded log.
+    fn error(&mut self, msg: String) {
+        self.toast = Some(Toast { msg: msg.clone(), err: true, undo: None, at: Instant::now() });
+        self.log.push(format!("⚠ {msg}"));
+    }
+
+    /// Journal a file action's `done` entries, log the outcome and flash it with an Undo button.
+    /// `snap` = result lists from before the action, put back if it is undone.
+    fn finished(&mut self, msg: String, batch: u64, done: Vec<undo::Entry>, mut errs: Vec<String>, snap: Option<Snap>) {
+        let any = !done.is_empty();
+        let recorded = match self.journal.record(done) {
+            Ok(()) => true,
+            Err(e) => {
+                errs.push(format!("JOURNAL WRITE FAILED, undo unavailable: {e}"));
+                false
+            }
+        };
+        let n_err = errs.len();
+        self.log.push(msg.clone());
+        self.log.extend(errs.into_iter().map(|e| format!("⚠ {e}")));
+        let msg = if n_err > 0 { format!("{msg} · {n_err} errors, see log") } else { msg };
+        let undo = (any && recorded).then_some(batch);
+        self.toast = Some(Toast { msg, err: n_err > 0, undo, at: Instant::now() });
+        if undo.is_some() {
+            self.snap = snap.map(|s| (batch, s));
+        }
+    }
+
+    fn undo(&mut self, b: u64) {
+        let errs = self.journal.undo_batch(b);
+        let restored = errs.is_empty() && self.snap.as_ref().is_some_and(|(sb, _)| *sb == b);
+        if restored
+            && let Some((_, snap)) = self.snap.take()
+            && let Some(res) = &mut self.res
+        {
+            snap.restore(res);
+        }
+        let msg = match (errs.len(), restored) {
+            (0, true) => "Undone".to_string(),
+            (0, false) => "Undone (rescan to refresh the lists)".to_string(),
+            (n, _) => format!("Undo: {n} errors, see log (rescan to refresh)"),
+        };
+        self.log.push(msg.clone());
+        self.log.extend(errs.iter().map(|e| format!("⚠ {e}")));
+        self.toast = Some(Toast { msg, err: !errs.is_empty(), undo: None, at: Instant::now() });
+    }
+
+    fn load_report(&mut self, p: &std::path::Path) {
+        match std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<Report>(&s).map_err(|e| e.to_string())) {
+            Ok(mut r) => {
+                // Reports written before a group was ignored still contain it.
+                drop_ignored(&mut r.groups, &self.journal.settings.ignored);
+                let (junk, junk_kind, why) = junk::group(r.clutter);
+                self.res = Some(ScanResult { roots: r.roots, groups: r.groups, largest: r.largest, scanned: r.scanned, secs: r.secs, junk, junk_kind, why, ..Default::default() });
+                self.tab = Tab::Dups;
+                self.sel.clear();
+                self.snap = None;
+                self.log.push(format!("loaded report {} ({})", p.display(), chrono_lite::Dt::from(r.created)));
+            }
+            Err(e) => self.error(format!("report: {e}")),
         }
     }
 
     fn ready(&self) -> bool {
-        let any_crit = self.crit.name || self.crit.size || self.crit.mtime || self.crit.content;
+        let any_crit = self.s.crit.name || self.s.crit.size || self.s.crit.mtime || self.s.crit.content;
         any_crit
-            && match self.mode {
+            && match self.s.mode {
                 Mode::System | Mode::Home => true,
-                Mode::Dirs => !self.roots.is_empty(),
-                Mode::TwoDirs => self.roots.len() == 2,
+                Mode::Dirs => !self.s.roots.is_empty(),
+                Mode::TwoDirs => self.s.roots.len() == 2,
             }
     }
 
@@ -492,20 +743,27 @@ impl App {
         ui.add_space(8.0);
         let w = ui.available_width();
         if let Some((p, _)) = &self.running {
-            let phase = scan::PHASES[p.phase.load(Ordering::Relaxed) as usize];
+            let ph = p.phase.load(Ordering::Relaxed);
+            if ph != self.phase_t.0 {
+                self.phase_t = (ph, Instant::now());
+            }
             let (done, total) = (p.hashed.load(Ordering::Relaxed), p.total.load(Ordering::Relaxed));
+            let step = self.steps.iter().position(|&s| s == ph).map_or(0, |i| i + 1);
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(format!("{phase}… {} files found", p.files_seen.load(Ordering::Relaxed)));
+                ui.label(format!("Step {step}/{} · {}… {} files found", self.steps.len(), scan::PHASES[ph as usize], p.files_seen.load(Ordering::Relaxed)));
             });
             let bar = if total > 0 {
-                egui::ProgressBar::new(done as f32 / total as f32).text(format!("{done} / {total}"))
+                // Linear estimate from this phase's rate so far; shown once it has settled a little.
+                let el = self.phase_t.1.elapsed().as_secs_f32();
+                let left = if done > 0 && el > 2.0 { format!(" · {} left", eta(el / done as f32 * (total - done.min(total)) as f32)) } else { String::new() };
+                egui::ProgressBar::new(done as f32 / total as f32).text(format!("{done} / {total}{left}"))
             } else {
                 egui::ProgressBar::new(0.0).animate(true)
             };
             ui.add(bar.fill(accent(ui.visuals().dark_mode)).desired_height(22.0));
             let esc = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-            if ui.add_sized([w, 32.0], egui::Button::new("Cancel")).on_hover_text("Stop the scan; partial results are discarded (Esc)").clicked() || esc {
+            if ui.add_sized([w, 32.0], egui::Button::new("Cancel")).on_hover_text("Stop the scan and show what was found so far (Esc)").clicked() || esc {
                 p.cancel.store(true, Ordering::Relaxed);
             }
         } else {
@@ -538,35 +796,37 @@ impl App {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             caption(ui, "Where");
+            let old = self.s.mode;
             egui::ComboBox::from_id_salt("mode")
-                .selected_text(self.mode.name())
+                .selected_text(self.s.mode.name())
                 .width(220.0)
                 .show_ui(ui, |ui| {
                     for m in Mode::ALL {
-                        if ui.selectable_value(&mut self.mode, m, m.name()).on_hover_text(m.tip()).changed() {
-                            self.exclude = m.excludes();
+                        if ui.selectable_value(&mut self.s.mode, m, m.name()).on_hover_text(m.tip()).changed() {
+                            self.s.exclude = merge_excludes(old, m, &self.s.exclude);
                         }
                     }
                 })
                 .response
-                .on_hover_text("What to scan. Picking an option also fills Exclude with its presets");
-            let mut skip = !self.hidden;
+                .on_hover_text("What to scan. Picking an option swaps in its Exclude presets and keeps your own entries");
+            self.presets_menu(ui);
+            let mut skip = !self.s.hidden;
             if ui.checkbox(&mut skip, "Skip hidden files").on_hover_text("Ignore dot-files and dot-folders").changed() {
-                self.hidden = !skip;
+                self.s.hidden = !skip;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), egui::widgets::global_theme_preference_buttons);
         });
         ui.horizontal_wrapped(|ui| {
             caption(ui, "Folders");
-            match self.mode {
+            match self.s.mode {
                 Mode::System | Mode::Home => {
                     let root = self.scan_opts().roots.remove(0);
                     ui.add_sized([0.0, h], egui::Label::new(format!("📁 {}", root.display())));
                 }
                 Mode::Dirs | Mode::TwoDirs => {
                     let mut rm = None;
-                    for (i, r) in self.roots.iter().enumerate() {
-                        let tag = if self.mode == Mode::TwoDirs { ["A: ", "B: "].get(i).copied().unwrap_or("") } else { "" };
+                    for (i, r) in self.s.roots.iter().enumerate() {
+                        let tag = if self.s.mode == Mode::TwoDirs { ["A: ", "B: "].get(i).copied().unwrap_or("") } else { "" };
                         // Folder "chip": same height as the buttons around it.
                         egui::Frame::new()
                             .fill(ui.visuals().faint_bg_color)
@@ -582,19 +842,28 @@ impl App {
                             });
                     }
                     if let Some(i) = rm {
-                        self.roots.remove(i);
+                        self.s.roots.remove(i);
                     }
-                    if ui.button("➕ Add folder…").on_hover_text("Add a folder to scan").clicked()
+                    let full = self.s.mode == Mode::TwoDirs && self.s.roots.len() >= 2;
+                    if ui
+                        .add_enabled(!full, egui::Button::new("➕ Add folder…"))
+                        .on_hover_text("Add a folder to scan")
+                        .on_disabled_hover_text("Compare uses exactly two folders; remove one first")
+                        .clicked()
                         && let Some(p) = rfd::FileDialog::new().pick_folder()
                     {
-                        self.roots.push(p);
+                        self.s.roots.push(p);
+                    }
+                    if self.s.mode == Mode::TwoDirs && self.s.roots.len() == 2 && ui.button("⇄ Swap").on_hover_text("Swap folders A and B").clicked() {
+                        self.s.roots.swap(0, 1);
                     }
                     for p in ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>()) {
-                        if p.is_dir() && !self.roots.contains(&p) {
-                            self.roots.push(p);
+                        let full = self.s.mode == Mode::TwoDirs && self.s.roots.len() >= 2;
+                        if p.is_dir() && !self.s.roots.contains(&p) && !full {
+                            self.s.roots.push(p);
                         }
                     }
-                    if self.mode == Mode::TwoDirs && self.roots.len() != 2 {
+                    if self.s.mode == Mode::TwoDirs && self.s.roots.len() != 2 {
                         ui.colored_label(Self::warn(ui), "Pick exactly 2 folders (A, B)");
                     }
                 }
@@ -602,43 +871,83 @@ impl App {
         });
         ui.horizontal(|ui| {
             caption(ui, "Exclude");
-            if ui.button("↺").on_hover_text("Reset to the presets for the selected mode").clicked() {
-                self.exclude = self.mode.excludes();
+            if ui.button("↺").on_hover_text("Reset to the presets for the selected mode (drops your own entries)").clicked() {
+                self.s.exclude = self.s.mode.excludes();
             }
-            ui.add(egui::TextEdit::singleline(&mut self.exclude).desired_width(f32::INFINITY))
-                .on_hover_text("Skip paths containing any of these substrings, separated by ;");
+            ui.add(egui::TextEdit::singleline(&mut self.s.exclude).desired_width(f32::INFINITY)).on_hover_text("Skip paths containing any of these substrings, separated by ;");
         });
         ui.add_space(10.0);
     }
 
+    /// Load, save and delete named scan setups.
+    fn presets_menu(&mut self, ui: &mut egui::Ui) {
+        let cur = self.presets.iter().find(|(_, p)| *p == self.s).map_or("Presets", |(n, _)| n.as_str()).to_string();
+        let (mut load, mut del) = (None, None);
+        egui::ComboBox::from_id_salt("presets")
+            .selected_text(format!("⭐ {cur}"))
+            .width(170.0)
+            .show_ui(ui, |ui| {
+                ui.set_min_width(260.0);
+                for (i, (name, _)) in self.presets.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("✖").on_hover_text("Delete this preset").clicked() {
+                            del = Some(i);
+                        }
+                        if ui.selectable_label(*name == cur, name).on_hover_text("Load: folders, mode, excludes and What to find").clicked() {
+                            load = Some(i);
+                        }
+                    });
+                }
+                if !self.presets.is_empty() {
+                    ui.separator();
+                }
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.preset_name).hint_text("preset name").desired_width(140.0));
+                    let name = self.preset_name.trim().to_string();
+                    if ui.add_enabled(!name.is_empty(), egui::Button::new("💾 Save current")).on_hover_text("Save the current scan setup; same name overwrites").clicked() {
+                        self.presets.retain(|(n, _)| *n != name);
+                        self.presets.push((name, self.s.clone()));
+                        self.preset_name.clear();
+                    }
+                });
+            })
+            .response
+            .on_hover_text("Saved scan setups (folders, mode, excludes, What to find)");
+        if let Some(i) = load {
+            self.s = self.presets[i].1.clone();
+        }
+        if let Some(i) = del {
+            self.presets.remove(i);
+        }
+    }
+
     fn sidebar_what(&mut self, ui: &mut egui::Ui) {
         ui.label("Duplicates match on:");
-        ui.checkbox(&mut self.crit.name, "Name").on_hover_text("Same file name");
-        ui.checkbox(&mut self.crit.size, "Size").on_hover_text("Same size in bytes");
-        ui.checkbox(&mut self.crit.mtime, "Modified date").on_hover_text("Same last-modified time");
-        ui.checkbox(&mut self.crit.content, "Content (BLAKE3 hash)")
-            .on_hover_text("Identical bytes. Slowest but the only safe choice before deleting; results are cached");
+        ui.checkbox(&mut self.s.crit.name, "Name").on_hover_text("Same file name");
+        ui.checkbox(&mut self.s.crit.size, "Size").on_hover_text("Same size in bytes");
+        ui.checkbox(&mut self.s.crit.mtime, "Modified date").on_hover_text("Same last-modified time");
+        ui.checkbox(&mut self.s.crit.content, "Content (BLAKE3 hash)").on_hover_text("Identical bytes. Slowest but the only safe choice before deleting; results are cached");
         ui.label("Also find:");
-        ui.checkbox(&mut self.find_dirs, "Duplicate folders").on_hover_text("Folders whose whole contents match another folder");
+        ui.checkbox(&mut self.s.find_dirs, "Duplicate folders").on_hover_text("Folders whose whole contents match another folder");
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.find_images, "Similar images, distance").on_hover_text("Visually similar pictures (resized, recompressed…)");
-            ui.add(egui::DragValue::new(&mut self.img_dist).range(0..=20)).on_hover_text("Max perceptual-hash difference: 0 = near identical, higher = looser");
+            ui.checkbox(&mut self.s.find_images, "Similar images, distance").on_hover_text("Visually similar pictures (resized, recompressed…)");
+            ui.add(egui::DragValue::new(&mut self.s.img_dist).range(0..=20)).on_hover_text("Max perceptual-hash difference: 0 = near identical, higher = looser");
         });
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.find_audio, "Similar music (tags), ±s").on_hover_text("Tracks with the same artist and title tags");
-            ui.add(egui::DragValue::new(&mut self.audio_tol).range(0..=30)).on_hover_text("Allowed duration difference in seconds");
+            ui.checkbox(&mut self.s.find_audio, "Similar music (tags), ±s").on_hover_text("Tracks with the same artist and title tags");
+            ui.add(egui::DragValue::new(&mut self.s.audio_tol).range(0..=30)).on_hover_text("Allowed duration difference in seconds");
         });
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.find_junk, "Clutter")
+            ui.checkbox(&mut self.s.find_junk, "Clutter")
                 .on_hover_text("Empty folders and files, temporary files, broken symlinks, rebuildable build/cache folders, misnamed images, problem file names");
-            ui.add_enabled(self.find_junk, egui::Checkbox::new(&mut self.find_corrupt, "+ broken images & music"))
+            ui.add_enabled(self.s.find_junk, egui::Checkbox::new(&mut self.s.find_corrupt, "+ broken images & music"))
                 .on_hover_text("Try to open every image and music file to find unreadable ones; slow on big libraries");
         });
         ui.horizontal(|ui| {
             ui.label("Min size KiB");
-            ui.add(egui::DragValue::new(&mut self.min_kib)).on_hover_text("Ignore files smaller than this");
+            ui.add(egui::DragValue::new(&mut self.s.min_kib)).on_hover_text("Ignore files smaller than this");
             ui.label("Largest: top");
-            ui.add(egui::DragValue::new(&mut self.top_n).range(1..=100_000)).on_hover_text("How many files to list in Disk usage → Largest files");
+            ui.add(egui::DragValue::new(&mut self.s.top_n).range(1..=100_000)).on_hover_text("How many files to list in Disk usage → Largest files");
         });
         let n = self.journal.settings.ignored.len();
         if n > 0 {
@@ -669,28 +978,41 @@ impl App {
                 .on_hover_text("Run this scan periodically in the background; open results with Load report")
                 .clicked()
             {
-                let a = cli::to_args(&self.scan_opts(), self.crit, self.mode == Mode::TwoDirs, self.find_junk, self.find_corrupt);
-                self.log.push(cli::schedule(self.sched_freq, &a).unwrap_or_else(|e| e));
+                let a = cli::to_args(&self.scan_opts(), self.s.crit, self.s.mode == Mode::TwoDirs, self.s.find_junk, self.s.find_corrupt);
+                match cli::schedule(self.sched_freq, &a) {
+                    Ok(m) => self.log.push(m),
+                    Err(e) => self.error(e),
+                }
+                self.refresh_schedule();
             }
             if ui.small_button("Unschedule").on_hover_text("Remove the scheduled background scan").clicked() {
-                self.log.push(cli::unschedule().unwrap_or_else(|e| e));
+                match cli::unschedule() {
+                    Ok(m) => self.log.push(m),
+                    Err(e) => self.error(e),
+                }
+                self.refresh_schedule();
             }
         });
-        if ui.button("📂 Load report…").on_hover_text("Open results saved by a scheduled scan").clicked()
-            && let Some(p) = rfd::FileDialog::new().set_directory(cli::reports_dir()).add_filter("report", &["json"]).pick_file()
-        {
-            match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<Report>(&s).map_err(|e| e.to_string())) {
-                Ok(mut r) => {
-                    // Reports written before a group was ignored still contain it.
-                    drop_ignored(&mut r.groups, &self.journal.settings.ignored);
-                    let (junk, junk_kind, why) = junk::group(r.clutter);
-                    self.res = Some(ScanResult { roots: r.roots, groups: r.groups, largest: r.largest, scanned: r.scanned, secs: r.secs, junk, junk_kind, why, ..Default::default() });
-                    self.tab = Tab::Dups;
-                    self.sel.clear();
-                }
-                Err(e) => self.log.push(format!("report: {e}")),
+        let when = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).map(|t| chrono_lite::Dt::from(t).to_string()).unwrap_or_default();
+        let status = match &self.sched {
+            (Some(f), _) => format!("Scheduled: {f}"),
+            (None, _) if cfg!(target_os = "linux") => "Not scheduled".into(),
+            _ => "Schedule status unknown on this system".into(),
+        };
+        let last = self.sched.1.as_ref().map_or("no reports yet".into(), |p| format!("last report {}", when(p)));
+        ui.label(RichText::new(format!("{status} · {last}")).small().weak());
+        ui.horizontal(|ui| {
+            if let Some(p) = self.sched.1.clone()
+                && ui.button("📄 Open latest").on_hover_text(format!("Open {}", p.display())).clicked()
+            {
+                self.load_report(&p);
             }
-        }
+            if ui.button("📂 Load report…").on_hover_text("Open results saved by a scheduled scan").clicked()
+                && let Some(p) = rfd::FileDialog::new().set_directory(cli::reports_dir()).add_filter("report", &["json"]).pick_file()
+            {
+                self.load_report(&p);
+            }
+        });
     }
 
     fn sidebar_safety(&mut self, ui: &mut egui::Ui) {
@@ -719,7 +1041,14 @@ impl App {
         if changed {
             self.save_settings();
         }
-        ui.label(format!("Hash cache: {} files", self.cache.len()));
+        ui.horizontal(|ui| {
+            ui.label(format!("Hash cache: {} files", self.cache.len()));
+            if ui.small_button("Clear").on_hover_text("Forget all cached hashes; the next scan rereads every file").clicked()
+                && let Err(e) = self.cache.clear()
+            {
+                self.error(format!("hash cache: {e}"));
+            }
+        });
     }
 
     /// Fixed-width date and right-aligned size columns, so rows line up.
@@ -797,7 +1126,8 @@ impl App {
                     if !self.log_open
                         && let Some(l) = self.log.last()
                     {
-                        ui.add(egui::Label::new(RichText::new(l).small().weak()).truncate());
+                        let t = RichText::new(l).small();
+                        ui.add(egui::Label::new(if l.starts_with('⚠') { t.color(ui.visuals().error_fg_color) } else { t.weak() }).truncate());
                     }
                 });
             });
@@ -805,7 +1135,8 @@ impl App {
         if self.log_open {
             egui::ScrollArea::vertical().id_salt("log").max_height(160.0).stick_to_bottom(true).show(ui, |ui| {
                 for l in &self.log {
-                    ui.small(l);
+                    let t = RichText::new(l).small();
+                    ui.label(if l.starts_with('⚠') { t.color(ui.visuals().error_fg_color) } else { t });
                 }
             });
         }
@@ -835,22 +1166,39 @@ impl App {
                 Tab::Clutter => ("🗑", "clutter"),
                 _ => ("✔", "duplicates"),
             };
-            Self::empty_state(ui, icon, &format!("No {what} found"), "Nothing to clean up here — or enable this search under “What to find”.");
+            let flag = match tab {
+                Tab::Folders => Some(&mut self.s.find_dirs),
+                Tab::Images => Some(&mut self.s.find_images),
+                Tab::Audio => Some(&mut self.s.find_audio),
+                Tab::Clutter => Some(&mut self.s.find_junk),
+                _ => None,
+            };
+            match flag {
+                Some(on) if !*on => {
+                    Self::empty_state(ui, icon, &format!("Search for {what} is off"), "Turn it on under “What to find”, or:");
+                    let go = ui.vertical_centered(|ui| ui.button(format!("Find {what} and rescan")).clicked()).inner;
+                    if go {
+                        *on = true;
+                        if self.ready() && self.running.is_none() {
+                            self.start_scan();
+                        }
+                    }
+                }
+                _ => Self::empty_state(ui, icon, &format!("No {what} found"), "Nothing to clean up here."),
+            }
             return;
         }
         // Clutter items have no kept copy: all of it is reclaimable.
-        let reclaim = |g: &Group| if tab == Tab::Clutter { g.iter().map(|f| f.size).sum() } else { g[0].size * (g.len() as u64 - 1) };
+        let reclaim = |g: &Group| {
+            if tab == Tab::Clutter { g.iter().map(|f| f.size).sum() } else { g[0].size * (g.len() as u64 - 1) }
+        };
         let wasted: u64 = groups.iter().map(reclaim).sum();
         let sel_n = groups.iter().flatten().filter(|f| self.sel.contains(&f.path)).count();
         let sel_bytes: u64 = groups.iter().flatten().filter(|f| self.sel.contains(&f.path)).map(|f| f.size).sum();
-        ui.label(format!(
-            "{} files scanned in {:.1}s · {} groups · {} reclaimable · {sel_n} selected ({})",
-            res.scanned,
-            res.secs,
-            groups.len(),
-            human(wasted),
-            human(sel_bytes)
-        ));
+        ui.label(format!("{} files scanned in {:.1}s · {} groups · {} reclaimable · {sel_n} selected ({})", res.scanned, res.secs, groups.len(), human(wasted), human(sel_bytes)));
+        if res.cancelled {
+            ui.colored_label(Self::warn(ui), "Scan was cancelled: these results are incomplete.");
+        }
         if tab == Tab::Images || tab == Tab::Audio {
             ui.colored_label(Self::warn(ui), "Similar ≠ identical: removed files can't be rebuilt from the kept one. Use Trash or Quarantine.");
         }
@@ -863,17 +1211,14 @@ impl App {
             if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
                 f.request_focus();
             }
+            ui.add(egui::TextEdit::singleline(&mut self.filter_ext).desired_width(80.0).hint_text("jpg,png")).on_hover_text("Show only groups with a file of these types (comma-separated extensions)");
+            ui.add(egui::DragValue::new(&mut self.filter_mb).range(0..=1_000_000).prefix("≥ ").suffix(" MB")).on_hover_text("Show only groups with a file at least this big (drag or type)");
             ui.label("Sort:");
             egui::ComboBox::from_id_salt("sort")
-                .selected_text(format!("{:?}", self.sort))
+                .selected_text(self.sort.label())
                 .show_ui(ui, |ui| {
-                    for (s, tip) in [
-                        (Sort::Wasted, "Most reclaimable space first"),
-                        (Sort::Size, "Biggest files first"),
-                        (Sort::Count, "Most copies first"),
-                        (Sort::Path, "Alphabetical by path"),
-                    ] {
-                        ui.selectable_value(&mut self.sort, s, format!("{s:?}")).on_hover_text(tip);
+                    for (s, tip) in [(Sort::Wasted, "Most reclaimable space first"), (Sort::Size, "Biggest files first"), (Sort::Count, "Most copies first"), (Sort::Path, "Alphabetical by path")] {
+                        ui.selectable_value(&mut self.sort, s, s.label()).on_hover_text(tip);
                     }
                 })
                 .response
@@ -892,21 +1237,16 @@ impl App {
             } else {
                 ui.label("Auto-select, keep:");
                 egui::ComboBox::from_id_salt("keep")
-                    .selected_text(format!("{:?}", self.keep))
+                    .selected_text(self.keep.label())
                     .show_ui(ui, |ui| {
-                        for (k, tip) in [
-                            (KeepRule::Oldest, "Keep the copy with the oldest modified date"),
-                            (KeepRule::Newest, "Keep the copy with the newest modified date"),
-                            (KeepRule::ShortestPath, "Keep the copy with the shortest path"),
-                            (KeepRule::FirstRoot, "Keep the copy in the first scanned folder"),
-                        ] {
-                            ui.selectable_value(&mut self.keep, k, format!("{k:?}")).on_hover_text(tip);
+                        for k in KeepRule::ALL {
+                            ui.selectable_value(&mut self.keep, k, k.label()).on_hover_text(k.tip());
                         }
                     })
                     .response
                     .on_hover_text("Which copy Apply rule keeps in each group");
-                ui.add(egui::TextEdit::singleline(&mut self.prefer).hint_text("prefer path…").desired_width(110.0))
-                    .on_hover_text("Keep copies whose path contains this text (e.g. /Photos/); the rule breaks ties");
+                ui.add(egui::TextEdit::singleline(&mut self.prefer).hint_text("prefer paths…").desired_width(130.0))
+                    .on_hover_text("Keep copies whose path contains this text (e.g. /Photos/). Several: /Photos/;/Archive/ — the first one found in a group wins; the rule breaks ties");
                 if ui.button("Apply rule").on_hover_text("In each group, select every copy except the one the rule keeps (protected files are never selected)").clicked() {
                     self.sel.extend(auto_select(groups, self.keep, &self.prefer, &self.journal.settings.protected));
                 }
@@ -921,6 +1261,7 @@ impl App {
                 self.collapsed.retain(|(t, _)| *t != tab as u8);
             }
         });
+        let mut errs = vec![];
         ui.horizontal_wrapped(|ui| {
             ui.strong("Act    ");
             let actions: &[Action] = if tab == Tab::Folders || tab == Tab::Clutter {
@@ -932,10 +1273,10 @@ impl App {
                 self.action = Action::Trash;
             }
             egui::ComboBox::from_id_salt("action")
-                .selected_text(format!("{:?}", self.action))
+                .selected_text(self.action.label())
                 .show_ui(ui, |ui| {
                     for &a in actions {
-                        let r = ui.selectable_value(&mut self.action, a, format!("{a:?}"));
+                        let r = ui.selectable_value(&mut self.action, a, a.label());
                         r.on_hover_text(match a {
                             Action::Trash => "Move selected files to the system trash",
                             Action::Delete => "Delete selected files (quarantined instead if Quarantine is on)",
@@ -966,18 +1307,25 @@ impl App {
                 changed |= ui.add(egui::DragValue::new(&mut st.retention_days).range(1..=3650).suffix(" d")).changed();
             }
             if changed && let Err(e) = self.journal.save() {
-                self.log.push(format!("settings: {e}"));
+                errs.push(format!("settings: {e}"));
             }
             if ui.button("Export CSV…").on_hover_text("Save all groups in this tab as a CSV file").clicked()
                 && let Some(p) = rfd::FileDialog::new().set_file_name("duplicates.csv").save_file()
                 && let Err(e) = std::fs::write(&p, to_csv(groups))
             {
-                self.log.push(format!("csv: {e}"));
+                errs.push(format!("csv: {e}"));
             }
         });
         ui.separator();
         let f = self.filter.to_lowercase();
-        let mut order: Vec<usize> = (0..groups.len()).filter(|&gi| f.is_empty() || groups[gi].iter().any(|x| x.path.to_string_lossy().to_lowercase().contains(&f))).collect();
+        let exts: Vec<String> = self.filter_ext.split(',').map(|e| e.trim().trim_start_matches('.').to_lowercase()).filter(|e| !e.is_empty()).collect();
+        let min = self.filter_mb * 1_000_000;
+        let shown = |x: &FileEntry| {
+            x.size >= min
+                && (f.is_empty() || x.path.to_string_lossy().to_lowercase().contains(&f))
+                && (exts.is_empty() || x.path.extension().is_some_and(|e| exts.contains(&e.to_string_lossy().to_lowercase())))
+        };
+        let mut order: Vec<usize> = (0..groups.len()).filter(|&gi| groups[gi].iter().any(shown)).collect();
         let wasted = reclaim;
         match self.sort {
             Sort::Wasted => order.sort_by_key(|&i| std::cmp::Reverse(wasted(&groups[i]))),
@@ -992,8 +1340,43 @@ impl App {
                 rows.extend((0..groups[gi].len()).map(|fi| Row::File(gi, fi)));
             }
         }
+        // Keyboard: ↑/↓ move, Space toggles the file (or folds the group), Enter on an image opens compare.
+        let (mut moved, mut compare) = (false, None);
+        if !ui.ctx().egui_wants_keyboard_input() && !rows.is_empty() && self.compare.is_none() && self.confirm.is_none() {
+            use egui::{Key, Modifiers as M};
+            let (dn, up, sp, en) =
+                ui.input_mut(|i| (i.consume_key(M::NONE, Key::ArrowDown), i.consume_key(M::NONE, Key::ArrowUp), i.consume_key(M::NONE, Key::Space), i.consume_key(M::NONE, Key::Enter)));
+            if dn || up || sp || en {
+                moved = dn || up || !self.kb_nav;
+                self.kb_nav = true;
+                self.cursor = self.cursor.min(rows.len() - 1);
+                if dn {
+                    self.cursor = (self.cursor + 1).min(rows.len() - 1);
+                }
+                if up {
+                    self.cursor = self.cursor.saturating_sub(1);
+                }
+                match rows[self.cursor] {
+                    Row::Head(gi) if sp => {
+                        let key = (tab as u8, gi);
+                        if !self.collapsed.remove(&key) {
+                            self.collapsed.insert(key);
+                        }
+                    }
+                    Row::File(gi, fi) if sp => {
+                        let p = &groups[gi][fi].path;
+                        if !self.sel.remove(p) && !is_protected(p, &self.journal.settings.protected) {
+                            self.sel.insert(p.clone());
+                        }
+                    }
+                    Row::Head(gi) | Row::File(gi, _) if en && tab == Tab::Images => compare = Some(gi),
+                    _ => {}
+                }
+            }
+        }
+        let cursor = self.kb_nav.then_some(self.cursor);
         let (mut open, mut protect, mut keep_only, mut ignore, mut fix) = (None, None, None, None, false);
-        let two = res.roots.len() == 2 && self.mode == Mode::TwoDirs;
+        let two = res.roots.len() == 2 && self.s.mode == Mode::TwoDirs;
         let prot = &self.journal.settings.protected;
         let row_h = if tab == Tab::Images { THUMB + 2.0 } else { ui.spacing().interact_size.y };
         // Gap between cards = item spacing; rows inside a card bridge it with their background.
@@ -1001,9 +1384,22 @@ impl App {
         ui.spacing_mut().item_spacing.y = GAP;
         let (head_bg, card_bg) = (ui.visuals().widgets.noninteractive.weak_bg_fill, ui.visuals().faint_bg_color);
         let pill = accent(ui.visuals().dark_mode);
-        egui::ScrollArea::vertical().id_salt(("groups", tab as u8)).auto_shrink(false).show_rows(ui, row_h, rows.len(), |ui, range| {
+        let mut area = egui::ScrollArea::vertical().id_salt(("groups", tab as u8)).auto_shrink(false);
+        if moved {
+            // Keep the cursor row in view: show_rows lays rows out every row_h + GAP.
+            let (off, h) = self.scroll;
+            let y = self.cursor as f32 * (row_h + GAP);
+            if y < off {
+                area = area.vertical_scroll_offset(y);
+            } else if y + row_h > off + h {
+                area = area.vertical_scroll_offset(y + row_h - h);
+            }
+        }
+        let out = area.show_rows(ui, row_h, rows.len(), |ui, range| {
             let full_x = ui.max_rect().x_range();
-            for row in &rows[range] {
+            let start = range.start;
+            for (ri, row) in rows[range].iter().enumerate() {
+                let ri = start + ri;
                 let bg = ui.painter().add(egui::Shape::Noop);
                 // (first row of card, last row of card, fill)
                 let (mut first, mut last, mut fill) = (false, false, card_bg);
@@ -1047,6 +1443,13 @@ impl App {
                                 egui::Frame::new().fill(pill).corner_radius(10).inner_margin(egui::Margin::symmetric(10, 2)).show(ui, |ui| {
                                     ui.label(RichText::new(format!("{}{}", human(wasted(g)), if tab == Tab::Clutter { "" } else { " wasted" })).small().strong().color(Color32::WHITE));
                                 });
+                                if tab != Tab::Clutter && all {
+                                    ui.colored_label(ui.visuals().error_fg_color, RichText::new("⚠ all copies selected").strong())
+                                        .on_hover_text("Nothing would be left of this file; this group is skipped when you run the action");
+                                }
+                                if tab == Tab::Images && ui.small_button("🔍 Compare").on_hover_text("View these images side by side (Enter)").clicked() {
+                                    compare = Some(gi);
+                                }
                                 if tab == Tab::Clutter && res.junk_kind[gi] == junk::Kind::WrongExt {
                                     fix |= ui.small_button("Fix selected").on_hover_text("Rename the selected files to the extension their content has (undo in History)").clicked();
                                 }
@@ -1075,7 +1478,10 @@ impl App {
                                 keep_only = Some((gi, fi));
                             }
                             if tab == Tab::Images {
-                                Self::thumb(&mut self.thumbs, &self.thumb_ch.0, ui, &fe.path);
+                                let (r, _) = Self::thumb(&mut self.thumbs, &self.thumb_ch.0, ui, &fe.path, THUMB, false);
+                                if r.on_hover_cursor(egui::CursorIcon::ZoomIn).on_hover_text("Click to compare this group side by side").clicked() {
+                                    compare = Some(gi);
+                                }
                             }
                             Self::meta_cols(ui, fe, row_h);
                             if two {
@@ -1102,8 +1508,20 @@ impl App {
                 let rad = RADIUS + 2;
                 let cr = egui::CornerRadius { nw: rad * first as u8, ne: rad * first as u8, sw: rad * last as u8, se: rad * last as u8 };
                 ui.painter().set(bg, egui::Shape::rect_filled(rect, cr, fill));
+                if cursor == Some(ri) {
+                    ui.painter().rect_stroke(
+                        r.response.rect.expand2(egui::vec2(0.0, 2.0)).with_min_x(full_x.min + 2.0).with_max_x(full_x.max - 2.0),
+                        4.0,
+                        egui::Stroke::new(2.0, pill),
+                        egui::StrokeKind::Inside,
+                    );
+                }
             }
         });
+        self.scroll = (out.state.clamped_offset().y, out.inner_rect.height());
+        if compare.is_some() {
+            self.compare = compare;
+        }
         if let Some((gi, fi)) = keep_only {
             for (i, fe) in groups[gi].iter().enumerate() {
                 if i == fi || is_protected(&fe.path, prot) {
@@ -1124,6 +1542,9 @@ impl App {
         }
         if let Some((l, r)) = open {
             self.open_merge(l, r, None);
+        }
+        for e in errs {
+            self.error(e);
         }
     }
 
@@ -1148,16 +1569,16 @@ impl App {
     /// Rename selected misnamed images to their real extension, as one undoable batch.
     fn fix_extensions(&mut self) {
         let Some(res) = &mut self.res else { return };
-        let Some(gi) = res.junk_kind.iter().position(|k| *k == junk::Kind::WrongExt) else { return };
+        let Some(gi) = res.junk_kind.iter().position(|k| *k == junk::Kind::WrongExt) else {
+            return;
+        };
+        let snap = Snap::of(res);
         let batch = new_batch();
-        let (mut done, mut n_err) = (vec![], 0);
+        let (mut done, mut errs) = (vec![], vec![]);
         for f in res.junk[gi].iter().filter(|f| self.sel.contains(&f.path)) {
             match junk::fix_ext(&f.path, batch) {
                 Ok(e) => done.push(e),
-                Err(e) => {
-                    n_err += 1;
-                    self.log.push(format!("{}: {e}", f.path.display()));
-                }
+                Err(e) => errs.push(format!("{}: {e}", f.path.display())),
             }
         }
         let fixed: HashSet<PathBuf> = done.iter().map(|e| e.orig.clone()).collect();
@@ -1167,10 +1588,7 @@ impl App {
             res.junk_kind.remove(gi);
         }
         self.sel.retain(|p| !fixed.contains(p));
-        self.log.push(format!("Fixed extensions: {} done, {n_err} errors (undo in History)", fixed.len()));
-        if let Err(e) = self.journal.record(done) {
-            self.log.push(format!("JOURNAL WRITE FAILED, undo unavailable: {e}"));
-        }
+        self.finished(format!("Fixed extensions of {} files", fixed.len()), batch, done, errs, Some(snap));
     }
 
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
@@ -1179,8 +1597,8 @@ impl App {
         let groups = Self::groups_of(res, tab);
         let eff = self.effective_action(tab);
         let n = groups.iter().flatten().filter(|f| self.sel.contains(&f.path)).count();
-        let (go, cancel) = Self::modal(ctx, "Confirm action", &format!("{eff:?} {n} items"), eff == Action::Delete, |ui| {
-            ui.label(RichText::new(format!("{eff:?} {n} selected items?")).size(16.0));
+        let (go, cancel) = Self::modal(ctx, "Confirm action", &format!("{} {n} items", eff.label()), eff == Action::Delete, |ui| {
+            ui.label(RichText::new(format!("{}: {n} selected items?", eff.label())).size(16.0));
             ui.add_space(4.0);
             if tab != Tab::Clutter && removes_all_copies(groups, &self.sel) {
                 Self::note(ui, Self::err(ui), "⚠ Some groups have ALL copies selected — those groups will be skipped.");
@@ -1203,7 +1621,7 @@ impl App {
                     "Folders were compared only on files the scan saw. Hidden files, files under the min size and excluded paths (.git, node_modules…) were NOT checked and are removed with the folder. Quarantined folders are purged after the retention period.",
                 );
             }
-            if tab == Tab::Dups && !self.crit.content {
+            if tab == Tab::Dups && !self.s.crit.content {
                 Self::note(ui, Self::warn(ui), "Content not compared: files that differ from the kept copy can't be rebuilt by undo (links refuse them).");
             }
             if eff == Action::Delete {
@@ -1235,13 +1653,12 @@ impl App {
             return;
         }
         let o = ApplyOpts { action: Some(eff), dest, batch, protected: self.journal.settings.protected.clone(), verify_bytes: self.journal.settings.verify_bytes, no_keep: tab == Tab::Clutter };
+        let snap = Snap::of(res);
         let (done, errs) = apply(groups, &self.sel, &o);
-        self.log.push(format!("{eff:?}: {} done, {} errors (undo in History)", done.len(), errs.len()));
-        self.log.extend(errs);
         let gone: Vec<PathBuf> = done.iter().map(|e| e.orig.clone()).collect();
-        if let Err(e) = self.journal.record(done) {
-            self.log.push(format!("JOURNAL WRITE FAILED, undo unavailable: {e}"));
-        }
+        let bytes: u64 = done.iter().map(|e| e.size).sum();
+        let msg = format!("{}: {} items ({})", eff.label(), done.len(), human(bytes));
+        self.finished(msg, batch, done, errs, Some(snap));
         // Drop handled items (and anything inside removed folders) from every view.
         self.sel.retain(|p| !gone.iter().any(|x| p.starts_with(x)));
         if let Some(res) = &mut self.res {
@@ -1265,6 +1682,11 @@ impl App {
 
     fn history_view(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            let freed: u64 =
+                self.journal.entries.iter().filter(|e| !e.undone && matches!(e.action, Action::Trash | Action::Delete | Action::Quarantine | Action::Hardlink | Action::Reflink)).map(|e| e.size).sum();
+            ui.label(RichText::new(format!("Cleaned up so far: {}", human(freed))).strong())
+                .on_hover_text("Duplicates trashed, deleted, quarantined or linked and not undone. Trash and quarantine free the space once emptied.");
+            ui.separator();
             ui.label(format!("Quarantine: {} · data dir {}", human(self.journal.quarantine_bytes()), self.journal.dir.display()));
             if ui.button("Empty quarantine…").on_hover_text("Permanently delete everything in quarantine and the backups").clicked() {
                 self.confirm_purge = true;
@@ -1284,9 +1706,9 @@ impl App {
                 let es: Vec<_> = self.journal.entries.iter().filter(|e| e.batch == b).collect();
                 let open = es.iter().filter(|e| !e.undone).count();
                 let head = format!(
-                    "{} · {:?} · {} items · {}{}",
+                    "{} · {} · {} items · {}{}",
                     chrono_lite::Dt::from(es[0].time),
-                    es[0].action,
+                    es[0].action.label(),
                     es.len(),
                     human(es.iter().map(|e| e.size).sum()),
                     if open == 0 { " · undone" } else { "" }
@@ -1314,18 +1736,119 @@ impl App {
                 });
             }
         });
-        // ponytail: Ctrl+Z only on History tab, so the user sees what gets undone.
-        let undo = undo.or_else(|| {
-            ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z))
-                .then(|| self.journal.entries.iter().filter(|e| !e.undone).map(|e| e.batch).max())
-                .flatten()
-        });
+        // Ctrl+Z here undoes the newest batch; elsewhere only the one the toast names (see ui()).
+        let undo = undo.or_else(|| ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)).then(|| self.journal.entries.iter().filter(|e| !e.undone).map(|e| e.batch).max()).flatten());
         if let Some(b) = undo {
-            let errs = self.journal.undo_batch(b);
-            self.log.push(format!("undo: {} errors (rescan to refresh views)", errs.len()));
-            self.log.extend(errs);
+            self.undo(b);
         }
     }
+
+    /// Floating message above the status bar; Undo button (or Ctrl+Z) reverts its batch.
+    fn toast_ui(&mut self, ctx: &egui::Context) {
+        let Some(t) = &self.toast else { return };
+        let life = if t.err { 15.0 } else { 10.0 };
+        let left = life - t.at.elapsed().as_secs_f32();
+        if left <= 0.0 {
+            self.toast = None;
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs_f32(left.min(1.0)));
+        let (mut undo, mut close) = (None, false);
+        if let Some(b) = t.undo
+            && self.tab != Tab::History
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z))
+        {
+            undo = Some(b);
+        }
+        egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -44.0]).order(egui::Order::Foreground).show(ctx, |ui| {
+            let v = ui.visuals();
+            let stroke = egui::Stroke::new(1.5, if t.err { v.error_fg_color } else { accent(v.dark_mode) });
+            egui::Frame::popup(ui.style()).stroke(stroke).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let txt = RichText::new(&t.msg).strong();
+                    ui.label(if t.err { txt.color(ui.visuals().error_fg_color) } else { txt });
+                    if let Some(b) = t.undo
+                        && ui.button("↶ Undo").on_hover_text("Revert this action (Ctrl+Z)").clicked()
+                    {
+                        undo = Some(b);
+                    }
+                    close = ui.small_button("✖").on_hover_text("Dismiss").clicked();
+                });
+            });
+        });
+        if close {
+            self.toast = None;
+        }
+        if let Some(b) = undo {
+            self.undo(b);
+        }
+    }
+
+    /// Side-by-side view of one similar-images group, with resolution and a Keep button per image.
+    fn compare_dialog(&mut self, ctx: &egui::Context) {
+        let Some(gi) = self.compare else { return };
+        let Some(g) = self.res.as_ref().and_then(|r| r.images.get(gi)).cloned() else {
+            self.compare = None;
+            return;
+        };
+        let mut keep = None;
+        let resp = egui::Modal::new(egui::Id::unique("compare")).show(ctx, |ui| {
+            let scr = ctx.content_rect().size();
+            ui.set_max_size(scr * 0.92);
+            ui.horizontal(|ui| {
+                ui.heading(format!("Compare {} similar images", g.len()));
+                ui.add(egui::Slider::new(&mut self.compare_size, 200.0..=1200.0).text("zoom").show_value(false)).on_hover_text("Image size");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").on_hover_text("Esc").clicked() {
+                        self.compare = None;
+                    }
+                });
+            });
+            ui.separator();
+            let side = self.compare_size;
+            egui::ScrollArea::both().max_height(scr.y * 0.92 - 80.0).show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    let best = g.iter().map(|f| f.size).max().unwrap_or(0);
+                    for (fi, fe) in g.iter().enumerate() {
+                        ui.vertical(|ui| {
+                            ui.set_width(side);
+                            let (r, dim) = Self::thumb(&mut self.previews, &self.thumb_ch.0, ui, &fe.path, side, true);
+                            if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open in the image viewer").clicked() {
+                                let _ = open::that(&fe.path);
+                            }
+                            let px = dim.map_or("…".into(), |[w, h]| format!("{w} × {h} px"));
+                            ui.label(RichText::new(format!("{px} · {}", human(fe.size))).strong().color(if fe.size == best {
+                                accent(ui.visuals().dark_mode)
+                            } else {
+                                ui.visuals().strong_text_color()
+                            }));
+                            ui.weak(chrono_lite::Dt::from(fe.mtime).to_string());
+                            ui.add(egui::Label::new(fe.path.display().to_string()).wrap());
+                            let on = self.sel.contains(&fe.path);
+                            ui.label(if on { RichText::new("selected for removal").color(ui.visuals().warn_fg_color) } else { RichText::new("kept").weak() });
+                            if ui.button("Keep this one").on_hover_text("Keep this image, select the others").clicked() {
+                                keep = Some(fi);
+                            }
+                        });
+                    }
+                });
+            });
+        });
+        if resp.should_close() {
+            self.compare = None;
+        }
+        if let Some(fi) = keep {
+            let prot = &self.journal.settings.protected;
+            for (i, fe) in g.iter().enumerate() {
+                if i == fi || is_protected(&fe.path, prot) {
+                    self.sel.remove(&fe.path);
+                } else {
+                    self.sel.insert(fe.path.clone());
+                }
+            }
+        }
+    }
+
 
     fn purge_dialog(&mut self, ctx: &egui::Context) {
         if !self.confirm_purge {
@@ -1386,6 +1909,9 @@ impl App {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.treemap, true, "Treemap").on_hover_text("Map of disk usage by folder");
             ui.selectable_value(&mut self.treemap, false, "Largest files").on_hover_text("Biggest files, largest first");
+            if res.cancelled {
+                ui.colored_label(Self::warn(ui), "Scan was cancelled: only folders walked so far are shown.");
+            }
         });
         if self.treemap {
             match &res.tree {
@@ -1428,14 +1954,15 @@ impl App {
         }
         for f in trashed {
             if is_protected(&f.path, &self.journal.settings.protected) {
-                self.log.push(format!("{}: protected", f.path.display()));
+                self.error(format!("{}: protected", f.path.display()));
                 continue;
             }
+            let snap = self.res.as_ref().map(Snap::of);
+            let batch = new_batch();
             match undo::trash_file(&f.path) {
                 Ok(stash) => {
-                    self.log.push(format!("trashed {}", f.path.display()));
-                    let _ = self.journal.record(vec![undo::Entry {
-                        batch: new_batch(),
+                    let done = vec![undo::Entry {
+                        batch,
                         time: std::time::SystemTime::now(),
                         action: Action::Trash,
                         orig: f.path.clone(),
@@ -1446,12 +1973,13 @@ impl App {
                         perms: 0,
                         stash,
                         undone: false,
-                    }]);
+                    }];
+                    self.finished(format!("Trashed {} ({})", f.path.display(), human(f.size)), batch, done, vec![], snap);
                     if let Some(res) = &mut self.res {
                         res.largest.retain(|x| x.path != f.path);
                     }
                 }
-                Err(e) => self.log.push(format!("{}: {e}", f.path.display())),
+                Err(e) => self.error(format!("{}: {e}", f.path.display())),
             }
         }
     }
@@ -1469,7 +1997,7 @@ impl App {
         ui.label(format!("A = {}   B = {}", res.roots[0].display(), res.roots[1].display()));
         ui.horizontal_wrapped(|ui| {
             for (i, s) in SYNC_STATES.iter().enumerate() {
-                ui.checkbox(&mut self.sync_show[i], format!("{s:?} ({})", count(*s))).on_hover_text("Show rows in this state");
+                ui.checkbox(&mut self.sync_show[i], format!("{} ({})", s.label(), count(*s))).on_hover_text("Show rows in this state");
             }
         });
         let mut copy: Option<bool> = None; // Some(true) = A→B
@@ -1564,11 +2092,9 @@ impl App {
                     Err(e) => errs.push(format!("{}: {e}", dst.display())),
                 }
             }
-            self.log.push(format!("sync copy: {} done, {} errors (undo in History)", done.len(), errs.len()));
-            self.log.extend(errs);
-            if let Err(e) = self.journal.record(done) {
-                self.log.push(format!("JOURNAL WRITE FAILED: {e}"));
-            }
+            let msg = format!("Copied {} files {}", done.len(), if a_to_b { "A → B" } else { "B → A" });
+            // ponytail: no snapshot for sync rows; rescan after undoing a copy.
+            self.finished(msg, batch, done, errs, None);
             self.sync_sel.clear();
         }
     }
@@ -1628,10 +2154,10 @@ impl App {
         if let Some(p) = save {
             let txt = ms.edited.clone().unwrap_or_else(|| ms.m.result());
             let r = self.journal.save_text(&p, &txt);
-            self.log.push(match r {
-                Ok(()) => format!("saved {} (undo in History)", p.display()),
-                Err(e) => format!("{}: {e}", p.display()),
-            });
+            match r {
+                Ok(()) => self.log.push(format!("saved {} (undo in History)", p.display())),
+                Err(e) => self.error(format!("{}: {e}", p.display())),
+            }
             return;
         }
         ui.separator();
@@ -1838,6 +2364,10 @@ fn draw_level(painter: &egui::Painter, t: &tree::Tree, node: usize, r: egui::Rec
 }
 
 impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, eframe::APP_KEY, &self.saved());
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         if let Some((_, rx)) = &self.running {
             match rx.try_recv() {
@@ -1850,16 +2380,19 @@ impl eframe::App for App {
             }
         }
         let ctx = ui.ctx().clone();
-        while let Ok((p, img)) = self.thumb_ch.1.try_recv() {
+        while let Ok((p, img, big, dim)) = self.thumb_ch.1.try_recv() {
+            let map = if big { &mut self.previews } else { &mut self.thumbs };
             // ponytail: drop all textures past the cap (visible ones re-decode); true LRU if the flicker shows.
-            if self.thumbs.len() > 1500 {
-                self.thumbs.retain(|_, t| t.is_none());
+            if map.len() > 1500 {
+                map.retain(|_, t| t.is_none());
             }
-            let tex = ctx.load_texture(p.display().to_string(), img, Default::default());
-            self.thumbs.insert(p, Some(tex));
+            let tex = ctx.load_texture(format!("{}{}", if big { "big:" } else { "" }, p.display()), img, Default::default());
+            map.insert(p, Some((tex, dim)));
         }
         self.confirm_dialog(&ctx);
         self.purge_dialog(&ctx);
+        self.compare_dialog(&ctx);
+        self.toast_ui(&ctx);
         // Added before the side panel so it spans the full window width.
         egui::Panel::top("where").show(ui, |ui| self.where_bar(ui));
         egui::Panel::left("side").default_size(370.0).show(ui, |ui| {
@@ -1881,22 +2414,51 @@ impl eframe::App for App {
         }
         egui::CentralPanel::default().show(ui, |ui| {
             let n = |f: fn(&ScanResult) -> usize| self.res.as_ref().map(f).unwrap_or(0);
-            let count = |c: usize| if c > 0 { format!(" {c}") } else { String::new() };
-            let tabs = [
+            let count = |c: usize| {
+                if c > 0 { format!(" {c}") } else { String::new() }
+            };
+            // Sync only means something for a two-folder compare.
+            let sync = self.s.mode == Mode::TwoDirs || self.res.as_ref().is_some_and(|r| !r.sync.is_empty());
+            let mut tabs = vec![
                 (Tab::Dups, format!("🗐 Duplicates{}", count(n(|r| r.groups.len())))),
                 (Tab::Folders, format!("📁 Folders{}", count(n(|r| r.dirs.len())))),
                 (Tab::Images, format!("🖼 Images{}", count(n(|r| r.images.len())))),
                 (Tab::Audio, format!("🎵 Music{}", count(n(|r| r.audio.len())))),
                 (Tab::Clutter, format!("🗑 Clutter{}", count(n(|r| r.junk.iter().map(Vec::len).sum())))),
                 (Tab::Largest, "📊 Disk".into()),
-                (Tab::Sync, "⇄ Sync".into()),
-                (Tab::Merge, "📝 Merge".into()),
-                (Tab::History, "↶ History".into()),
             ];
+            if sync {
+                tabs.push((Tab::Sync, "⇄ Sync".into()));
+            }
+            let main_n = tabs.len();
+            tabs.push((Tab::Merge, "📝 Merge".into()));
+            tabs.push((Tab::History, "↶ History".into()));
+            if !sync && self.tab == Tab::Sync {
+                self.tab = Tab::Dups;
+            }
+            // Ctrl+1…9 jump to the n-th visible tab.
+            let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9];
+            for (k, (t, _)) in keys.iter().zip(&tabs) {
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, *k)) {
+                    self.tab = *t;
+                }
+            }
+            // Ctrl+F from a tab without a filter: go to Duplicates (its filter grabs the key next frame).
+            if !matches!(self.tab, Tab::Dups | Tab::Folders | Tab::Images | Tab::Audio | Tab::Clutter) && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+                self.tab = Tab::Dups;
+            }
+            let before = self.tab;
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                for (t, label) in tabs {
+                for (i, (t, label)) in tabs.into_iter().enumerate() {
+                    if i == main_n {
+                        // Tools on the right, apart from the result tabs.
+                        let w = ui.available_width() - 260.0;
+                        if w > 0.0 {
+                            ui.add_space(w);
+                        }
+                    }
                     let tip = match t {
                         Tab::Dups => "Groups of duplicate files",
                         Tab::Folders => "Folders with identical contents",
@@ -1914,11 +2476,15 @@ impl eframe::App for App {
                         .fill(if on { accent(ui.visuals().dark_mode) } else { Color32::TRANSPARENT })
                         .stroke(egui::Stroke::NONE)
                         .min_size(egui::vec2(0.0, 32.0));
-                    if ui.add(btn).on_hover_text(tip).clicked() {
+                    if ui.add(btn).on_hover_text(format!("{tip} (Ctrl+{})", i + 1)).clicked() {
                         self.tab = t;
                     }
                 }
             });
+            if self.tab != before {
+                self.cursor = 0;
+                self.kb_nav = false;
+            }
             ui.add_space(2.0);
             ui.separator();
             match self.tab {
@@ -1930,6 +2496,21 @@ impl eframe::App for App {
             }
         });
     }
+}
+
+/// "~1m 20s" style time left.
+fn eta(secs: f32) -> String {
+    let s = secs.round() as u64;
+    match s {
+        0..60 => format!("~{s}s"),
+        60..3600 => format!("~{}m {:02}s", s / 60, s % 60),
+        _ => format!("~{}h {:02}m", s / 3600, s / 60 % 60),
+    }
+}
+
+#[test]
+fn eta_format() {
+    assert_eq!((eta(5.2), eta(80.0), eta(3725.0)), ("~5s".into(), "~1m 20s".into(), "~1h 02m".into()));
 }
 
 /// Minimal UTC date formatting; avoids pulling chrono for one label.

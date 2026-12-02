@@ -6,6 +6,17 @@ use std::sync::atomic::Ordering;
 const IMG_EXT: &[&str] = &["jpg", "jpeg", "png", "gif", "bmp", "webp", "tif", "tiff"];
 const AUDIO_EXT: &[&str] = &["mp3", "flac", "ogg", "opus", "m4a", "aac", "wav", "wv", "ape", "mpc", "aiff"];
 
+/// Width × height from the image header; 0 if unreadable.
+pub fn pixels(p: &std::path::Path) -> u64 {
+    image::image_dimensions(p).map(|(w, h)| w as u64 * h as u64).unwrap_or(0)
+}
+
+/// Audio bitrate in kbps from the file header; 0 if unreadable.
+pub fn bitrate(p: &std::path::Path) -> u32 {
+    use lofty::prelude::*;
+    lofty::read_from_path(p).ok().and_then(|t| t.properties().audio_bitrate()).unwrap_or(0)
+}
+
 fn has_ext(f: &FileEntry, exts: &[&str]) -> bool {
     f.path.extension().and_then(|e| e.to_str()).is_some_and(|e| exts.contains(&e.to_ascii_lowercase().as_str()))
 }

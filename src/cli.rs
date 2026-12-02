@@ -1,11 +1,11 @@
-//! Headless CLI + scheduled scans. GUI starts when no arguments are given.
+//! Headless CLI + scheduled scans. GUI starts when no arguments (or only folders) are given.
 use crate::scan::*;
 use crate::undo::{Journal, data_dir};
 use std::path::PathBuf;
 
 const USAGE: &str = "\
 usage:
-  tidytwin                                    start the GUI
+  tidytwin [FOLDER...]                        start the GUI (optionally with folders to scan)
   tidytwin scan [OPTIONS] PATH...             find duplicates, print report
   tidytwin schedule hourly|daily|weekly [OPTIONS] PATH...
                                              run the scan periodically; reports go to the
@@ -30,8 +30,10 @@ options:
   --broken         with --clutter: also open every image/music file to find broken ones (slow)
 
 apply options:
-  --keep RULE      copy to keep per group: oldest|newest|shortest|first-root (default oldest)
-  --prefer TEXT    keep copies whose path contains TEXT; RULE breaks ties
+  --keep RULE      copy to keep per group: oldest|newest|shortest|first-root|
+                   largest|pixels|bitrate                  (default oldest)
+  --prefer LIST    keep copies whose path contains these ;-separated texts (first
+                   matching one wins); RULE breaks ties
   --action A       trash|quarantine|hardlink|reflink (default quarantine; undo with undo-last)
   --dry-run        list what would be acted on, change nothing
 Protected folders from the GUI settings are never touched.
@@ -207,7 +209,12 @@ fn parse_apply(args: &[String]) -> Result<ApplyArgs, String> {
                     "newest" => KeepRule::Newest,
                     "shortest" => KeepRule::ShortestPath,
                     "first-root" => KeepRule::FirstRoot,
-                    v => return Err(format!("--keep: oldest,newest,shortest,first-root (got {v})")),
+                    "largest" => KeepRule::Largest,
+                    "pixels" => KeepRule::Pixels,
+                    "bitrate" => KeepRule::Bitrate,
+                    v => {
+                        return Err(format!("--keep: oldest,newest,shortest,first-root,largest,pixels,bitrate (got {v})"));
+                    }
                 }
             }
             "--prefer" => a.prefer = val()?.clone(),
@@ -218,7 +225,9 @@ fn parse_apply(args: &[String]) -> Result<ApplyArgs, String> {
                     "quarantine" => Action::Quarantine,
                     "hardlink" => Action::Hardlink,
                     "reflink" => Action::Reflink,
-                    v => return Err(format!("--action: trash,quarantine,hardlink,reflink (got {v})")),
+                    v => {
+                        return Err(format!("--action: trash,quarantine,hardlink,reflink (got {v})"));
+                    }
                 }
             }
             "--dry-run" => a.dry_run = true,
@@ -321,6 +330,17 @@ pub fn unschedule() -> Result<String, String> {
     } else {
         Ok("remove the tidytwin line from `crontab -e`".into())
     }
+}
+
+/// Frequency of the installed schedule, if we can tell (Linux systemd timer only).
+pub fn schedule_status() -> Option<String> {
+    let t = std::fs::read_to_string(systemd_user_dir().ok()?.join("tidytwin-scan.timer")).ok()?;
+    t.lines().find_map(|l| l.strip_prefix("OnCalendar=")).map(str::to_string)
+}
+
+/// Newest report written by a scheduled scan.
+pub fn latest_report() -> Option<PathBuf> {
+    std::fs::read_dir(reports_dir()).ok()?.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")).max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok()).map(|e| e.path())
 }
 
 fn systemd_user_dir() -> Result<PathBuf, String> {

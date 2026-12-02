@@ -265,6 +265,12 @@ impl HashCache {
         self.map.lock().unwrap().len()
     }
 
+    /// Forget every cached hash (next scan rehashes everything).
+    pub fn clear(&self) -> std::io::Result<()> {
+        self.map.lock().unwrap().clear();
+        self.save()
+    }
+
     fn get(&self, f: &FileEntry, full: bool, compute: impl FnOnce() -> std::io::Result<[u8; 32]>) -> Option<[u8; 32]> {
         {
             let m = self.map.lock().unwrap();
@@ -368,12 +374,46 @@ pub fn sort_groups(groups: &mut [Group]) {
     groups.sort_by_key(|g| std::cmp::Reverse(g[0].size * (g.len() as u64 - 1)));
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub enum KeepRule {
     Oldest,
     Newest,
     ShortestPath,
     FirstRoot,
+    /// Biggest file: usually the least-compressed version of a near-duplicate.
+    Largest,
+    /// Most pixels (images).
+    Pixels,
+    /// Highest bitrate (music).
+    Bitrate,
+}
+
+impl KeepRule {
+    pub const ALL: [KeepRule; 7] = [KeepRule::Oldest, KeepRule::Newest, KeepRule::ShortestPath, KeepRule::FirstRoot, KeepRule::Largest, KeepRule::Pixels, KeepRule::Bitrate];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            KeepRule::Oldest => "Oldest",
+            KeepRule::Newest => "Newest",
+            KeepRule::ShortestPath => "Shortest path",
+            KeepRule::FirstRoot => "First folder",
+            KeepRule::Largest => "Largest file",
+            KeepRule::Pixels => "Highest resolution",
+            KeepRule::Bitrate => "Highest bitrate",
+        }
+    }
+
+    pub fn tip(self) -> &'static str {
+        match self {
+            KeepRule::Oldest => "Keep the copy with the oldest modified date",
+            KeepRule::Newest => "Keep the copy with the newest modified date",
+            KeepRule::ShortestPath => "Keep the copy with the shortest path",
+            KeepRule::FirstRoot => "Keep the copy in the first scanned folder",
+            KeepRule::Largest => "Keep the biggest file (best quality for similar images and music)",
+            KeepRule::Pixels => "Keep the image with the most pixels (reads image headers)",
+            KeepRule::Bitrate => "Keep the track with the highest bitrate (reads audio headers)",
+        }
+    }
 }
 
 pub fn is_protected(p: &Path, protected: &[PathBuf]) -> bool {
@@ -382,12 +422,17 @@ pub fn is_protected(p: &Path, protected: &[PathBuf]) -> bool {
 
 /// Mark everything for removal except one file per group chosen by `rule`.
 /// Files under `protected` dirs are never selected; a group containing one keeps it.
-/// Non-empty `prefer`: copies whose path contains it win; `rule` breaks ties (or decides if none match).
+/// `prefer` is a `;`-separated list of path substrings: copies matching the first pattern any copy
+/// matches win; `rule` breaks ties (or decides if none match).
 pub fn auto_select(groups: &[Group], rule: KeepRule, prefer: &str, protected: &[PathBuf]) -> HashSet<PathBuf> {
+    let pats: Vec<&str> = prefer.split(';').map(str::trim).filter(|p| !p.is_empty()).collect();
     let mut sel = HashSet::new();
     for g in groups {
-        let hit = |f: &&FileEntry| !prefer.is_empty() && f.path.to_string_lossy().contains(prefer);
-        let pool: Vec<&FileEntry> = if g.iter().any(|f| hit(&f)) { g.iter().filter(hit).collect() } else { g.iter().collect() };
+        let hit = |f: &FileEntry, p: &str| f.path.to_string_lossy().contains(p);
+        let pool: Vec<&FileEntry> = match pats.iter().find(|p| g.iter().any(|f| hit(f, p))) {
+            Some(p) => g.iter().filter(|f| hit(f, p)).collect(),
+            None => g.iter().collect(),
+        };
         let pool = pool.into_iter();
         let keep = if g.iter().any(|f| is_protected(&f.path, protected)) {
             None
@@ -397,6 +442,9 @@ pub fn auto_select(groups: &[Group], rule: KeepRule, prefer: &str, protected: &[
                 KeepRule::Newest => pool.max_by_key(|f| f.mtime),
                 KeepRule::ShortestPath => pool.min_by_key(|f| f.path.as_os_str().len()),
                 KeepRule::FirstRoot => pool.min_by_key(|f| f.root),
+                KeepRule::Largest => pool.max_by_key(|f| f.size),
+                KeepRule::Pixels => pool.max_by_key(|f| crate::media::pixels(&f.path)),
+                KeepRule::Bitrate => pool.max_by_key(|f| crate::media::bitrate(&f.path)),
             }
         };
         let keep = keep.map(|f| &f.path);
@@ -438,6 +486,21 @@ pub enum Action {
     Overwrite,
     /// Journal-only: a new file created by sync copy. Undo deletes it.
     Created,
+}
+
+impl Action {
+    pub fn label(self) -> &'static str {
+        match self {
+            Action::Trash => "Move to trash",
+            Action::Delete => "Delete",
+            Action::Quarantine => "Quarantine",
+            Action::Hardlink => "Hardlink",
+            Action::Reflink => "Reflink (clone)",
+            Action::MoveTo => "Move to folder…",
+            Action::Overwrite => "Overwrite",
+            Action::Created => "Copy",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -611,7 +674,9 @@ pub fn to_csv(groups: &[Group]) -> String {
 
 /// Heuristic: no NUL bytes in first 8 KiB and valid UTF-8 there.
 pub fn is_text(p: &Path) -> bool {
-    let Ok(mut f) = std::fs::File::open(p) else { return false };
+    let Ok(mut f) = std::fs::File::open(p) else {
+        return false;
+    };
     let mut buf = [0u8; 8192];
     let n = f.read(&mut buf).unwrap_or(0);
     let b = &buf[..n];
@@ -687,6 +752,8 @@ mod tests {
         // Prefer path beats the rule: FirstRoot alone would keep a/x.
         assert_eq!(auto_select(&g, KeepRule::FirstRoot, "/b/", &[]), [d.join("a/x.bin")].into());
         assert_eq!(auto_select(&g, KeepRule::FirstRoot, "/nomatch/", &[]), [d.join("b/y.bin")].into());
+        // Several patterns: the first one that matches decides, even if listed later ones match too.
+        assert_eq!(auto_select(&g, KeepRule::FirstRoot, "/nomatch/; /b/ ;/a/", &[]), [d.join("a/x.bin")].into());
         let forced: HashSet<_> = [d.join("b/y.bin")].into();
         let (ok, errs) = apply(&g, &forced, &ApplyOpts { action: Some(Action::Delete), protected: prot, ..Default::default() });
         assert_eq!((ok.len(), errs.len()), (0, 1));
