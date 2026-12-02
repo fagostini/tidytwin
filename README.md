@@ -81,7 +81,7 @@ Running an AppImage needs `libfuse2` (`libfuse2t64` on Ubuntu 24.04+).
 
 ```sh
 cargo deb
-sudo apt install ./target/debian/tidytwin_0.3.0-1_amd64.deb
+sudo apt install ./target/debian/tidytwin_0.4.0-1_amd64.deb
 ```
 
 Needs [cargo-deb](https://github.com/kornelski/cargo-deb) (`cargo install cargo-deb`).
