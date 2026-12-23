@@ -730,15 +730,77 @@ impl App {
             }
     }
 
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
-        egui::CollapsingHeader::new(RichText::new("What to find").strong()).default_open(true).show(ui, |ui| self.sidebar_what(ui));
-        let ready = self.ready();
-        egui::CollapsingHeader::new(RichText::new("Schedule & reports").strong()).show(ui, |ui| self.sidebar_schedule(ui, ready));
-        egui::CollapsingHeader::new(RichText::new("Safety").strong()).show(ui, |ui| self.sidebar_safety(ui));
+    /// Left rail: Scan button, result views with counts, tools.
+    fn nav(&mut self, ui: &mut egui::Ui) {
+        self.scan_bar(ui);
+        let n = |f: fn(&ScanResult) -> usize| self.res.as_ref().map(f).unwrap_or(0);
+        // Sync only means something for a two-folder compare.
+        let sync = self.s.mode == Mode::TwoDirs || self.res.as_ref().is_some_and(|r| !r.sync.is_empty());
+        let results = vec![
+            (Tab::Dups, "🗐 Duplicates", n(|r| r.groups.len()), "Groups of duplicate files"),
+            (Tab::Folders, "📁 Folders", n(|r| r.dirs.len()), "Folders with identical contents"),
+            (Tab::Images, "🖼 Images", n(|r| r.images.len()), "Visually similar images"),
+            (Tab::Audio, "🎵 Music", n(|r| r.audio.len()), "Same song in several files"),
+            (Tab::Clutter, "🗑 Clutter", n(|r| r.junk.iter().map(Vec::len).sum()), "Empty folders, temporary files, broken symlinks and broken files"),
+        ];
+        let mut tools = vec![(Tab::Largest, "📊 Disk usage", 0, "Treemap and largest files")];
+        if sync {
+            tools.push((Tab::Sync, "⇄ Sync", 0, "Differences between folders A and B"));
+        } else if self.tab == Tab::Sync {
+            self.tab = Tab::Dups;
+        }
+        tools.push((Tab::Merge, "📝 Merge", 0, "Compare and merge two text files"));
+        tools.push((Tab::History, "↶ History", 0, "Past actions; undo them here"));
+        // Ctrl+F from a view without a filter: go to Duplicates (its filter grabs the key next frame).
+        if !matches!(self.tab, Tab::Dups | Tab::Folders | Tab::Images | Tab::Audio | Tab::Clutter) && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+            self.tab = Tab::Dups;
+        }
+        let before = self.tab;
+        // Ctrl+1…9 jump to the n-th visible view.
+        let mut keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9].into_iter().zip(1..);
+        let w = ui.available_width();
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (title, items) in [("RESULTS", results), ("TOOLS", tools)] {
+            ui.add_space(10.0);
+            ui.label(RichText::new(title).small().weak());
+            ui.add_space(2.0);
+            for (t, label, count, tip) in items {
+                let (key, i) = keys.next().unwrap();
+                let on = self.tab == t;
+                let ink = |r: RichText| if on { r.color(Color32::WHITE) } else { r };
+                let cnt = if count > 0 { count.to_string() } else { String::new() };
+                let btn = egui::Button::new(ink(RichText::new(label)))
+                    .right_text(ink(RichText::new(cnt).small()))
+                    .fill(if on { accent(ui.visuals().dark_mode) } else { Color32::TRANSPARENT })
+                    .stroke(egui::Stroke::NONE)
+                    .min_size(egui::vec2(w, 34.0));
+                if ui.add(btn).on_hover_text(format!("{tip} (Ctrl+{i})")).clicked() || ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key)) {
+                    self.tab = t;
+                }
+            }
+        }
+        if self.tab != before {
+            self.cursor = 0;
+            self.kb_nav = false;
+        }
+        if let Some(f) = &self.sched.0 {
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("⏰ Scheduled scan: {f}")).small().weak());
+            });
+        }
     }
 
-    /// Pinned to the bottom of the sidebar: big accent Scan button, or progress while running.
+    /// Top-bar button that opens a panel of settings; stays open while you click inside.
+    fn popup(ui: &mut egui::Ui, label: String, body: impl FnOnce(&mut egui::Ui)) {
+        use egui::containers::menu::{MenuButton, MenuConfig};
+        MenuButton::new(label).config(MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)).ui(ui, |ui| {
+            ui.set_min_width(340.0);
+            body(ui);
+        });
+    }
+
+    /// Top of the nav rail: big accent Scan button, or progress while running.
     fn scan_bar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         let w = ui.available_width();
@@ -749,7 +811,7 @@ impl App {
             }
             let (done, total) = (p.hashed.load(Ordering::Relaxed), p.total.load(Ordering::Relaxed));
             let step = self.steps.iter().position(|&s| s == ph).map_or(0, |i| i + 1);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spinner();
                 ui.label(format!("Step {step}/{} · {}… {} files found", self.steps.len(), scan::PHASES[ph as usize], p.files_seen.load(Ordering::Relaxed)));
             });
@@ -772,7 +834,7 @@ impl App {
             let btn = egui::Button::new(RichText::new("🔍  Scan").size(20.0).strong().color(Color32::WHITE)).fill(accent(ui.visuals().dark_mode));
             if ui
                 .add_enabled(ready, btn.min_size(egui::vec2(w, 44.0)))
-                .on_hover_text("Scan the folders in the top bar with the options above (Ctrl+R)")
+                .on_hover_text("Scan the folders in the top bar with its options (Ctrl+R)")
                 .on_disabled_hover_text("Pick folders in the top bar and at least one match criterion")
                 .clicked()
                 || hotkey
@@ -783,23 +845,16 @@ impl App {
         ui.add_space(8.0);
     }
 
-    /// Full-width top bar: scan mode, hidden files, theme / folders / excludes.
+    /// Top bar, one wrapping row: scan mode, folders, then settings behind buttons.
     fn where_bar(&mut self, ui: &mut egui::Ui) {
         let h = ui.spacing().interact_size.y;
-        // Fixed-width, left-aligned row caption so all rows line up.
-        let caption = |ui: &mut egui::Ui, t: &str| {
-            let (r, _) = ui.allocate_exact_size(egui::vec2(80.0, h), egui::Sense::hover());
-            let font = egui::TextStyle::Body.resolve(ui.style());
-            ui.painter().text(r.left_center() + egui::vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, t, font, ui.visuals().strong_text_color());
-        };
-        ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            caption(ui, "Where");
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
             let old = self.s.mode;
             egui::ComboBox::from_id_salt("mode")
                 .selected_text(self.s.mode.name())
-                .width(220.0)
+                .width(180.0)
                 .show_ui(ui, |ui| {
                     for m in Mode::ALL {
                         if ui.selectable_value(&mut self.s.mode, m, m.name()).on_hover_text(m.tip()).changed() {
@@ -809,15 +864,6 @@ impl App {
                 })
                 .response
                 .on_hover_text("What to scan. Picking an option swaps in its Exclude presets and keeps your own entries");
-            self.presets_menu(ui);
-            let mut skip = !self.s.hidden;
-            if ui.checkbox(&mut skip, "Skip hidden files").on_hover_text("Ignore dot-files and dot-folders").changed() {
-                self.s.hidden = !skip;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), egui::widgets::global_theme_preference_buttons);
-        });
-        ui.horizontal_wrapped(|ui| {
-            caption(ui, "Folders");
             match self.s.mode {
                 Mode::System | Mode::Home => {
                     let root = self.scan_opts().roots.remove(0);
@@ -868,15 +914,30 @@ impl App {
                     }
                 }
             }
+            ui.separator();
+            let c = self.s.crit;
+            let on: Vec<&str> = [(c.name, "name"), (c.size, "size"), (c.mtime, "date"), (c.content, "content")].into_iter().filter(|x| x.0).map(|x| x.1).collect();
+            let what = if on.is_empty() { "nothing".into() } else { on.join(" + ") };
+            Self::popup(ui, format!("🔍 Match: {what}"), |ui| self.sidebar_what(ui));
+            let n = self.s.exclude.split(';').filter(|e| !e.trim().is_empty()).count();
+            Self::popup(ui, format!("🚫 {n} excludes"), |ui| {
+                let mut skip = !self.s.hidden;
+                if ui.checkbox(&mut skip, "Skip hidden files").on_hover_text("Ignore dot-files and dot-folders").changed() {
+                    self.s.hidden = !skip;
+                }
+                ui.label("Skip paths containing any of these, separated by ;");
+                ui.add(egui::TextEdit::multiline(&mut self.s.exclude).desired_rows(3).desired_width(420.0));
+                if ui.button("↺ Reset").on_hover_text("Reset to the presets for the selected mode (drops your own entries)").clicked() {
+                    self.s.exclude = self.s.mode.excludes();
+                }
+            });
+            self.presets_menu(ui);
+            let ready = self.ready();
+            Self::popup(ui, "⏰ Schedule".into(), |ui| self.sidebar_schedule(ui, ready));
+            Self::popup(ui, "🛡 Safety".into(), |ui| self.sidebar_safety(ui));
+            egui::widgets::global_theme_preference_buttons(ui);
         });
-        ui.horizontal(|ui| {
-            caption(ui, "Exclude");
-            if ui.button("↺").on_hover_text("Reset to the presets for the selected mode (drops your own entries)").clicked() {
-                self.s.exclude = self.s.mode.excludes();
-            }
-            ui.add(egui::TextEdit::singleline(&mut self.s.exclude).desired_width(f32::INFINITY)).on_hover_text("Skip paths containing any of these substrings, separated by ;");
-        });
-        ui.add_space(10.0);
+        ui.add_space(8.0);
     }
 
     /// Load, save and delete named scan setups.
@@ -1195,7 +1256,77 @@ impl App {
         let wasted: u64 = groups.iter().map(reclaim).sum();
         let sel_n = groups.iter().flatten().filter(|f| self.sel.contains(&f.path)).count();
         let sel_bytes: u64 = groups.iter().flatten().filter(|f| self.sel.contains(&f.path)).map(|f| f.size).sum();
-        ui.label(format!("{} files scanned in {:.1}s · {} groups · {} reclaimable · {sel_n} selected ({})", res.scanned, res.secs, groups.len(), human(wasted), human(sel_bytes)));
+        let mut errs = vec![];
+        if sel_n > 0 {
+            // Shown only while something is selected, so the action sits next to its target.
+            egui::Panel::bottom("act").show(ui, |ui| {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(format!("{sel_n} selected"));
+                    ui.label(format!("· {}", human(sel_bytes)));
+                    ui.separator();
+                    let actions: &[Action] = if tab == Tab::Folders || tab == Tab::Clutter {
+                        &[Action::Trash, Action::Delete, Action::MoveTo]
+                    } else {
+                        &[Action::Trash, Action::Delete, Action::Hardlink, Action::Reflink, Action::MoveTo]
+                    };
+                    if !actions.contains(&self.action) {
+                        self.action = Action::Trash;
+                    }
+                    egui::ComboBox::from_id_salt("action")
+                        .selected_text(self.action.label())
+                        .show_ui(ui, |ui| {
+                            for &a in actions {
+                                let r = ui.selectable_value(&mut self.action, a, a.label());
+                                r.on_hover_text(match a {
+                                    Action::Trash => "Move selected files to the system trash",
+                                    Action::Delete => "Delete selected files (quarantined instead if Quarantine is on)",
+                                    Action::Hardlink => "All copies become one file: they share the kept copy's permissions, owner and modified date, and editing one edits all.",
+                                    Action::Reflink => "Copy-on-write clone: keeps permissions and modified date, but the owner becomes you.",
+                                    Action::MoveTo => "Move selected files to a folder you choose",
+                                    _ => "",
+                                });
+                            }
+                        })
+                        .response
+                        .on_hover_text("What to do with the selected files");
+                    if ui
+                        .add_enabled(sel_n > 0, egui::Button::new(RichText::new("Run on selected…").strong().color(Color32::WHITE)).fill(accent(ui.visuals().dark_mode)))
+                        .on_hover_text("Review and confirm the action on the selected files")
+                        .on_disabled_hover_text("Select some files first")
+                        .clicked()
+                    {
+                        self.confirm = Some(tab);
+                    }
+                    let st = &mut self.journal.settings;
+                    let mut changed = ui
+                        .checkbox(&mut st.quarantine, "Quarantine")
+                        .on_hover_text("Delete moves files to a quarantine folder instead; undo is instant and lossless. Space is freed only when purged.")
+                        .changed();
+                    if st.quarantine {
+                        ui.label("purge after");
+                        changed |= ui.add(egui::DragValue::new(&mut st.retention_days).range(1..=3650).suffix(" d")).changed();
+                    }
+                    if changed && let Err(e) = self.journal.save() {
+                        errs.push(format!("settings: {e}"));
+                    }
+                    if ui.button("Clear").on_hover_text("Deselect everything").clicked() {
+                        self.sel.clear();
+                    }
+                });
+                ui.add_space(6.0);
+            });
+        }
+        let noun = match tab {
+            Tab::Folders => "duplicate folder groups",
+            Tab::Images => "similar image groups",
+            Tab::Audio => "similar music groups",
+            Tab::Clutter => "kinds of clutter",
+            _ => "duplicate groups",
+        };
+        ui.add_space(4.0);
+        ui.label(RichText::new(format!("{} {noun}", groups.len())).heading().strong());
+        ui.label(RichText::new(format!("{} reclaimable · {} files scanned in {:.1}s", human(wasted), res.scanned, res.secs)).weak());
         if res.cancelled {
             ui.colored_label(Self::warn(ui), "Scan was cancelled: these results are incomplete.");
         }
@@ -1203,7 +1334,6 @@ impl App {
             ui.colored_label(Self::warn(ui), "Similar ≠ identical: removed files can't be rebuilt from the kept one. Use Trash or Quarantine.");
         }
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Select");
             ui.label("Filter:");
             let f = ui
                 .add(egui::TextEdit::singleline(&mut self.filter).desired_width(160.0).hint_text("path contains…"))
@@ -1251,63 +1381,11 @@ impl App {
                     self.sel.extend(auto_select(groups, self.keep, &self.prefer, &self.journal.settings.protected));
                 }
             }
-            if ui.button("Clear").on_hover_text("Deselect everything").clicked() {
-                self.sel.clear();
-            }
             if ui.button("Collapse all").on_hover_text("Fold all groups").clicked() {
                 self.collapsed.extend((0..groups.len()).map(|gi| (tab as u8, gi)));
             }
             if ui.button("Expand all").on_hover_text("Unfold all groups").clicked() {
                 self.collapsed.retain(|(t, _)| *t != tab as u8);
-            }
-        });
-        let mut errs = vec![];
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Act    ");
-            let actions: &[Action] = if tab == Tab::Folders || tab == Tab::Clutter {
-                &[Action::Trash, Action::Delete, Action::MoveTo]
-            } else {
-                &[Action::Trash, Action::Delete, Action::Hardlink, Action::Reflink, Action::MoveTo]
-            };
-            if !actions.contains(&self.action) {
-                self.action = Action::Trash;
-            }
-            egui::ComboBox::from_id_salt("action")
-                .selected_text(self.action.label())
-                .show_ui(ui, |ui| {
-                    for &a in actions {
-                        let r = ui.selectable_value(&mut self.action, a, a.label());
-                        r.on_hover_text(match a {
-                            Action::Trash => "Move selected files to the system trash",
-                            Action::Delete => "Delete selected files (quarantined instead if Quarantine is on)",
-                            Action::Hardlink => "All copies become one file: they share the kept copy's permissions, owner and modified date, and editing one edits all.",
-                            Action::Reflink => "Copy-on-write clone: keeps permissions and modified date, but the owner becomes you.",
-                            Action::MoveTo => "Move selected files to a folder you choose",
-                            _ => "",
-                        });
-                    }
-                })
-                .response
-                .on_hover_text("What to do with the selected files");
-            if ui
-                .add_enabled(sel_n > 0, egui::Button::new("Run on selected…"))
-                .on_hover_text("Review and confirm the action on the selected files")
-                .on_disabled_hover_text("Select some files first")
-                .clicked()
-            {
-                self.confirm = Some(tab);
-            }
-            let st = &mut self.journal.settings;
-            let mut changed = ui
-                .checkbox(&mut st.quarantine, "Quarantine")
-                .on_hover_text("Delete moves files to a quarantine folder instead; undo is instant and lossless. Space is freed only when purged.")
-                .changed();
-            if st.quarantine {
-                ui.label("purge after");
-                changed |= ui.add(egui::DragValue::new(&mut st.retention_days).range(1..=3650).suffix(" d")).changed();
-            }
-            if changed && let Err(e) = self.journal.save() {
-                errs.push(format!("settings: {e}"));
             }
             if ui.button("Export CSV…").on_hover_text("Save all groups in this tab as a CSV file").clicked()
                 && let Some(p) = rfd::FileDialog::new().set_file_name("duplicates.csv").save_file()
@@ -2393,13 +2471,9 @@ impl eframe::App for App {
         self.purge_dialog(&ctx);
         self.compare_dialog(&ctx);
         self.toast_ui(&ctx);
-        // Added before the side panel so it spans the full window width.
+        // Nav rail first so it spans the full window height.
+        egui::Panel::left("nav").default_size(210.0).show(ui, |ui| self.nav(ui));
         egui::Panel::top("where").show(ui, |ui| self.where_bar(ui));
-        egui::Panel::left("side").default_size(370.0).show(ui, |ui| {
-            // Bottom first so the scrollable options take the remaining height.
-            egui::Panel::bottom("scanbar").show(ui, |ui| self.scan_bar(ui));
-            egui::ScrollArea::vertical().show(ui, |ui| self.sidebar(ui));
-        });
         egui::Panel::bottom("log").show(ui, |ui| self.log_bar(ui));
         let title = match &self.running {
             Some((p, _)) => {
@@ -2413,80 +2487,6 @@ impl eframe::App for App {
             self.title = title;
         }
         egui::CentralPanel::default().show(ui, |ui| {
-            let n = |f: fn(&ScanResult) -> usize| self.res.as_ref().map(f).unwrap_or(0);
-            let count = |c: usize| {
-                if c > 0 { format!(" {c}") } else { String::new() }
-            };
-            // Sync only means something for a two-folder compare.
-            let sync = self.s.mode == Mode::TwoDirs || self.res.as_ref().is_some_and(|r| !r.sync.is_empty());
-            let mut tabs = vec![
-                (Tab::Dups, format!("🗐 Duplicates{}", count(n(|r| r.groups.len())))),
-                (Tab::Folders, format!("📁 Folders{}", count(n(|r| r.dirs.len())))),
-                (Tab::Images, format!("🖼 Images{}", count(n(|r| r.images.len())))),
-                (Tab::Audio, format!("🎵 Music{}", count(n(|r| r.audio.len())))),
-                (Tab::Clutter, format!("🗑 Clutter{}", count(n(|r| r.junk.iter().map(Vec::len).sum())))),
-                (Tab::Largest, "📊 Disk".into()),
-            ];
-            if sync {
-                tabs.push((Tab::Sync, "⇄ Sync".into()));
-            }
-            let main_n = tabs.len();
-            tabs.push((Tab::Merge, "📝 Merge".into()));
-            tabs.push((Tab::History, "↶ History".into()));
-            if !sync && self.tab == Tab::Sync {
-                self.tab = Tab::Dups;
-            }
-            // Ctrl+1…9 jump to the n-th visible tab.
-            let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9];
-            for (k, (t, _)) in keys.iter().zip(&tabs) {
-                if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, *k)) {
-                    self.tab = *t;
-                }
-            }
-            // Ctrl+F from a tab without a filter: go to Duplicates (its filter grabs the key next frame).
-            if !matches!(self.tab, Tab::Dups | Tab::Folders | Tab::Images | Tab::Audio | Tab::Clutter) && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
-                self.tab = Tab::Dups;
-            }
-            let before = self.tab;
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for (i, (t, label)) in tabs.into_iter().enumerate() {
-                    if i == main_n {
-                        // Tools on the right, apart from the result tabs.
-                        let w = ui.available_width() - 260.0;
-                        if w > 0.0 {
-                            ui.add_space(w);
-                        }
-                    }
-                    let tip = match t {
-                        Tab::Dups => "Groups of duplicate files",
-                        Tab::Folders => "Folders with identical contents",
-                        Tab::Images => "Visually similar images",
-                        Tab::Audio => "Same song in several files",
-                        Tab::Clutter => "Empty folders, temporary files, broken symlinks and broken files",
-                        Tab::Largest => "Treemap and largest files",
-                        Tab::Sync => "Differences between folders A and B",
-                        Tab::Merge => "Compare and merge two text files",
-                        Tab::History => "Past actions; undo them here",
-                    };
-                    let on = self.tab == t;
-                    let txt = RichText::new(label);
-                    let btn = egui::Button::new(if on { txt.color(Color32::WHITE) } else { txt })
-                        .fill(if on { accent(ui.visuals().dark_mode) } else { Color32::TRANSPARENT })
-                        .stroke(egui::Stroke::NONE)
-                        .min_size(egui::vec2(0.0, 32.0));
-                    if ui.add(btn).on_hover_text(format!("{tip} (Ctrl+{})", i + 1)).clicked() {
-                        self.tab = t;
-                    }
-                }
-            });
-            if self.tab != before {
-                self.cursor = 0;
-                self.kb_nav = false;
-            }
-            ui.add_space(2.0);
-            ui.separator();
             match self.tab {
                 Tab::Dups | Tab::Folders | Tab::Images | Tab::Audio | Tab::Clutter => self.groups_view(ui, self.tab),
                 Tab::Largest => self.largest_view(ui),
